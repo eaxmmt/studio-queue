@@ -23,36 +23,6 @@ cargo install --git https://github.com/eaxmmt/studio-queue
 
 Point your MCP client's Roblox Studio server command at `target/release/studio-queue` (or `studio-queue.exe` on Windows).
 
-## Embedding as a Rust Library (Roade)
-
-Add `studio-queue` to your `Cargo.toml`:
-
-```toml
-[dependencies]
-studio-queue = { git = "https://github.com/eaxmmt/studio-queue" }
-```
-
-Inspect and control queues from UI/host code, or launch the proxy in-process with explicit options:
-
-```rust
-use studio_queue::{ProxyOptions, QueueConfig, StudioQueue, run_proxy_with_options};
-
-// Inspect / manage queues from Roade
-let queue = StudioQueue::new(QueueConfig::default());
-for state in queue.list_studios()? {
-    println!("{}: holder={:?}, waiters={}", state.studio_id, state.holder, state.waiters.len());
-}
-queue.promote_waiter("studio-1", "agent-b")?;
-queue.remove_waiter("studio-1", "agent-c")?;
-queue.force_clear_holder("studio-1")?;
-
-// Or run the MCP proxy directly without mutating env vars
-let options = ProxyOptions {
-    owner_id: Some("thread-42".into()),
-    ..Default::default()
-};
-let _exit_code = run_proxy_with_options(QueueConfig::default(), options).await?;
-```
 
 ## CLI
 
