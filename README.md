@@ -33,25 +33,6 @@ studio-queue watch [--studio <id>] [--interval <ms>] # Live-updating terminal qu
 studio-queue clear [--studio <id>]                   # Force-clear active holder lock(s)
 studio-queue doctor                                  # Check Roblox MCP setup & live handshake
 ```
-
-## Environment Variables
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `STUDIO_QUEUE_DIR` | `%LOCALAPPDATA%\Roblox\studio-queue` (Win) / `~/Library/Application Support/studio-queue` (macOS) / `~/.local/state/studio-queue` (Linux) | Directory for per-studio lock and state files |
-| `STUDIO_QUEUE_OWNER` | Proxy PID | Human-readable owner/agent label shown in queue status and UI |
-| `STUDIO_QUEUE_CHILD_CMD` | Platform Roblox Studio MCP binary | Override upstream MCP command |
-| `STUDIO_QUEUE_CHILD_ARGS` | *(empty)* | Upstream args (JSON array or space-separated) |
-| `STUDIO_LOCK_CHILD` | *(unset)* | Backwards-compatible Node script override (`node <path>`) |
-| `STUDIO_QUEUE_WAIT_MS` | `240000` | Max wait before returning a retryable busy error |
-| `STUDIO_QUEUE_MAX_HOLD_MS` | `600000` | Hard cap on any play hold |
-| `STUDIO_QUEUE_IDLE_HOLD_MS` | `60000` | Auto-stop idle manual Play holder when another agent waits |
-| `STUDIO_QUEUE_EDIT_SETTLE_MS` | `5000` | Settle delay after another agent finishes an edit |
-| `STUDIO_QUEUE_MAX_EDIT_WAIT_MS` | `30000` | Cap on waiting for edits to settle |
-| `STUDIO_QUEUE_RETRY_GRACE_MS` | `90000` | Duration a timed-out waiter keeps its original FIFO slot |
-| `STUDIO_QUEUE_PROBE_INTERVAL_MS` | `10000` | Minimum interval between `get_studio_state` manual-stop probes |
-| `STUDIO_QUEUE_WAITER_STALE_MS` | `15000` | Timeout for unresponsive active waiters |
-
 ---
 
 `studio-queue` is built to power **Roade**, an agentic development environment for building Roblox games with AI.
