@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::process::is_pid_alive;
+use crate::tools::normalize_edit_target;
 
 const RECENT_EDIT_RETENTION_MS: u64 = 600_000;
 const RECENT_EDIT_NOTICE_WINDOW_MS: u64 = 300_000;
@@ -16,6 +18,7 @@ const PLAY_STARTUP_GRACE_MS: u64 = 30_000;
 const ACTIVE_EDIT_MIN_STALE_MS: u64 = 60_000;
 
 static EDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+static OP_SEQ: AtomicU64 = AtomicU64::new(1);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +241,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EditScope {
+    /// Targets a single script path (e.g. `multi_edit` with `file_path`).
+    Script,
+    /// Place-wide or arbitrary DataModel mutation (`execute_luau(Edit)`, `save_place`, `open_place`, etc.).
+    #[default]
+    Exclusive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holder {
     pub owner_id: String,
@@ -249,6 +262,10 @@ pub struct Holder {
     pub last_probe_ms: Option<u64>,
     #[serde(default = "default_true")]
     pub play_active: bool,
+    #[serde(default)]
+    pub needs_recovery: bool,
+    #[serde(default)]
+    pub last_recovery_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +278,10 @@ pub struct Waiter {
     #[serde(default)]
     pub timed_out_at_ms: Option<u64>,
     pub tool: String,
+    #[serde(default)]
+    pub edit_scope: Option<EditScope>,
+    #[serde(default)]
+    pub edit_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +291,22 @@ pub struct ActiveEdit {
     pub pid: u32,
     pub tool: String,
     pub target: String,
+    #[serde(default)]
+    pub scope: EditScope,
     pub started_ms: u64,
+    #[serde(default)]
+    pub heartbeat_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveOp {
+    pub id: String,
+    pub owner_id: String,
+    pub pid: u32,
+    pub tool: String,
+    pub started_ms: u64,
+    #[serde(default)]
+    pub heartbeat_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +327,8 @@ pub struct QueueState {
     #[serde(default)]
     pub active_edits: Vec<ActiveEdit>,
     #[serde(default)]
+    pub active_ops: Vec<ActiveOp>,
+    #[serde(default)]
     pub recent_edits: Vec<EditRecord>,
     #[serde(default = "default_next_seq")]
     pub next_seq: u64,
@@ -307,6 +345,7 @@ impl QueueState {
             holder: None,
             waiters: Vec::new(),
             active_edits: Vec::new(),
+            active_ops: Vec::new(),
             recent_edits: Vec::new(),
             next_seq: 1,
         }
@@ -320,6 +359,7 @@ pub enum AcquireOutcome {
     },
     WaitingForEdits {
         remaining_ms: u64,
+        has_active_work: bool,
     },
     Busy {
         holder: Option<Holder>,
@@ -327,6 +367,7 @@ pub enum AcquireOutcome {
         queue_len: usize,
         can_probe_manual_stop: bool,
         holder_idle_needs_force_stop: bool,
+        holder_needs_recovery: bool,
     },
 }
 
@@ -399,12 +440,15 @@ impl StudioQueue {
         pid: u32,
         kind: HoldKind,
         tool: &str,
-        wait_for_edits: bool,
+        wait_for_settle: bool,
     ) -> io::Result<AcquireOutcome> {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id && holder.kind != HoldKind::Playtest {
+                if holder.owner_id == owner_id
+                    && holder.kind != HoldKind::Playtest
+                    && !holder.needs_recovery
+                {
                     holder.last_activity_ms = now;
                     holder.kind = kind;
                     state.waiters.retain(|w| w.owner_id != owner_id);
@@ -414,14 +458,27 @@ impl StudioQueue {
                 }
             }
 
-            let my_seq = upsert_waiter(state, owner_id, pid, tool, now);
+            let my_seq = upsert_waiter(state, owner_id, pid, tool, None, None, now);
             let min_active_seq = min_active_waiter_seq(state);
 
             if state.holder.is_none() && min_active_seq == Some(my_seq) {
-                if wait_for_edits {
-                    if let Some(remaining_ms) = edit_settle_remaining(state, owner_id, now, &config)
+                let has_active_other_edit =
+                    state.active_edits.iter().any(|e| e.owner_id != owner_id);
+                let has_active_other_op = state.active_ops.iter().any(|o| o.owner_id != owner_id);
+                if has_active_other_edit || has_active_other_op {
+                    return AcquireOutcome::WaitingForEdits {
+                        remaining_ms: config.edit_settle_ms.clamp(50, 100),
+                        has_active_work: true,
+                    };
+                }
+                if wait_for_settle {
+                    if let Some(remaining_ms) =
+                        edit_settle_cooldown_remaining(state, owner_id, now, &config)
                     {
-                        return AcquireOutcome::WaitingForEdits { remaining_ms };
+                        return AcquireOutcome::WaitingForEdits {
+                            remaining_ms,
+                            has_active_work: false,
+                        };
                     }
                 }
                 state.waiters.retain(|w| w.owner_id != owner_id);
@@ -433,6 +490,8 @@ impl StudioQueue {
                     last_activity_ms: now,
                     last_probe_ms: None,
                     play_active: false,
+                    needs_recovery: false,
+                    last_recovery_ms: None,
                 });
                 return AcquireOutcome::Granted {
                     recent_other_edits: collect_recent_other_edits(state, owner_id, now),
@@ -454,7 +513,7 @@ impl StudioQueue {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id {
+                if holder.owner_id == owner_id && !holder.needs_recovery {
                     holder.last_activity_ms = now;
                     state.waiters.retain(|w| w.owner_id != owner_id);
                     return AcquireOutcome::Granted {
@@ -470,7 +529,7 @@ impl StudioQueue {
                 };
             }
 
-            let my_seq = upsert_waiter(state, owner_id, pid, tool, now);
+            let my_seq = upsert_waiter(state, owner_id, pid, tool, None, None, now);
             let min_active_seq = min_active_waiter_seq(state);
 
             if state.holder.is_none() && min_active_seq == Some(my_seq) {
@@ -485,36 +544,52 @@ impl StudioQueue {
     }
 
     /// Atomically verifies Play mode is not held by another agent and registers an
-    /// `ActiveEdit` under the same file lock, preventing TOCTOU races with `try_acquire_play`.
-    pub fn try_begin_edit(
+    /// in-flight `ActiveOp` reservation under the same file lock, preventing another agent
+    /// from starting Play mode while this runtime operation is still executing.
+    pub fn try_begin_runtime_op(
         &self,
         studio_id: &str,
         owner_id: &str,
         pid: u32,
         tool: &str,
-        target: &str,
     ) -> io::Result<(AcquireOutcome, Option<String>)> {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
-            let can_proceed = match state.holder.as_mut() {
-                None => true,
-                Some(holder) if holder.owner_id == owner_id => {
+            if let Some(holder) = state.holder.as_mut() {
+                if holder.owner_id == owner_id && !holder.needs_recovery {
                     holder.last_activity_ms = now;
-                    true
+                    state.waiters.retain(|w| w.owner_id != owner_id);
+                    let id = format!("{}-op-{}", owner_id, OP_SEQ.fetch_add(1, Ordering::Relaxed));
+                    state.active_ops.push(ActiveOp {
+                        id: id.clone(),
+                        owner_id: owner_id.to_string(),
+                        pid,
+                        tool: tool.to_string(),
+                        started_ms: now,
+                        heartbeat_ms: now,
+                    });
+                    return (
+                        AcquireOutcome::Granted {
+                            recent_other_edits: Vec::new(),
+                        },
+                        Some(id),
+                    );
                 }
-                Some(_) => false,
-            };
+            }
 
-            if can_proceed {
+            let my_seq = upsert_waiter(state, owner_id, pid, tool, None, None, now);
+            let min_active_seq = min_active_waiter_seq(state);
+
+            if state.holder.is_none() && min_active_seq == Some(my_seq) {
                 state.waiters.retain(|w| w.owner_id != owner_id);
-                let id = format!("{}-{}", owner_id, EDIT_SEQ.fetch_add(1, Ordering::Relaxed));
-                state.active_edits.push(ActiveEdit {
+                let id = format!("{}-op-{}", owner_id, OP_SEQ.fetch_add(1, Ordering::Relaxed));
+                state.active_ops.push(ActiveOp {
                     id: id.clone(),
                     owner_id: owner_id.to_string(),
                     pid,
                     tool: tool.to_string(),
-                    target: target.to_string(),
                     started_ms: now,
+                    heartbeat_ms: now,
                 });
                 return (
                     AcquireOutcome::Granted {
@@ -524,7 +599,111 @@ impl StudioQueue {
                 );
             }
 
-            let my_seq = upsert_waiter(state, owner_id, pid, tool, now);
+            (
+                build_busy(state, my_seq, min_active_seq, now, &config),
+                None,
+            )
+        })
+    }
+
+    pub fn end_runtime_op(&self, studio_id: &str, op_id: &str) -> io::Result<()> {
+        self.with_locked_state(studio_id, |state, _| {
+            state.active_ops.retain(|o| o.id != op_id);
+        })
+    }
+
+    /// Atomically verifies Play mode is not held by another agent, checks for conflicting
+    /// active edits, and registers an `ActiveEdit` under the same file lock.
+    pub fn try_begin_edit(
+        &self,
+        studio_id: &str,
+        owner_id: &str,
+        pid: u32,
+        tool: &str,
+        target: &str,
+    ) -> io::Result<(AcquireOutcome, Option<String>)> {
+        let scope = if tool == "multi_edit" && !target.trim().is_empty() && target != "multi_edit" {
+            EditScope::Script
+        } else {
+            EditScope::Exclusive
+        };
+        self.try_begin_edit_scoped(studio_id, owner_id, pid, tool, target, scope)
+    }
+
+    /// Scoped variant of [`Self::try_begin_edit`] allowing callers to specify whether the edit
+    /// targets a single script (`EditScope::Script`) or is place-wide (`EditScope::Exclusive`).
+    pub fn try_begin_edit_scoped(
+        &self,
+        studio_id: &str,
+        owner_id: &str,
+        pid: u32,
+        tool: &str,
+        target: &str,
+        scope: EditScope,
+    ) -> io::Result<(AcquireOutcome, Option<String>)> {
+        let config = self.config.clone();
+        self.with_locked_state(studio_id, |state, now| {
+            let blocked_by_holder = match state.holder.as_mut() {
+                None => false,
+                Some(holder) if holder.owner_id == owner_id && !holder.needs_recovery => {
+                    holder.last_activity_ms = now;
+                    false
+                }
+                Some(_) => true,
+            };
+
+            let has_conflicting_active_edit = state
+                .active_edits
+                .iter()
+                .any(|e| edits_conflict(e.scope, &e.target, scope, target));
+
+            let existing_seq = state
+                .waiters
+                .iter()
+                .find(|w| w.owner_id == owner_id)
+                .map(|w| w.seq);
+            let my_effective_seq = existing_seq.unwrap_or(u64::MAX);
+
+            let blocked_by_earlier_waiter = state.waiters.iter().any(|w| {
+                if w.owner_id == owner_id || w.timed_out_at_ms.is_some() {
+                    return false;
+                }
+                if w.seq >= my_effective_seq {
+                    return false;
+                }
+                match w.edit_scope {
+                    Some(w_scope) => {
+                        let w_target = w.edit_target.as_deref().unwrap_or("");
+                        edits_conflict(w_scope, w_target, scope, target)
+                    }
+                    // Respect FIFO if this editor was already queued behind an earlier Play waiter;
+                    // fresh non-conflicting edits during settle cooldown are still allowed through.
+                    None => existing_seq.is_some(),
+                }
+            });
+
+            if !blocked_by_holder && !has_conflicting_active_edit && !blocked_by_earlier_waiter {
+                state.waiters.retain(|w| w.owner_id != owner_id);
+                let id = format!("{}-{}", owner_id, EDIT_SEQ.fetch_add(1, Ordering::Relaxed));
+                state.active_edits.push(ActiveEdit {
+                    id: id.clone(),
+                    owner_id: owner_id.to_string(),
+                    pid,
+                    tool: tool.to_string(),
+                    target: target.to_string(),
+                    scope,
+                    started_ms: now,
+                    heartbeat_ms: now,
+                });
+                return (
+                    AcquireOutcome::Granted {
+                        recent_other_edits: Vec::new(),
+                    },
+                    Some(id),
+                );
+            }
+
+            let my_seq = upsert_waiter(state, owner_id, pid, tool, Some(scope), Some(target), now);
             let min_active_seq = min_active_waiter_seq(state);
             (
                 build_busy(state, my_seq, min_active_seq, now, &config),
@@ -552,9 +731,60 @@ impl StudioQueue {
                 };
             }
 
-            let my_seq = upsert_waiter(state, owner_id, pid, tool, now);
+            let my_seq = upsert_waiter(state, owner_id, pid, tool, None, None, now);
             let min_active_seq = min_active_waiter_seq(state);
             build_busy(state, my_seq, min_active_seq, now, &config)
+        })
+    }
+
+    pub fn mark_holder_needs_recovery(&self, studio_id: &str, owner_id: &str) -> io::Result<bool> {
+        self.with_locked_state(studio_id, |state, _| {
+            if let Some(holder) = state.holder.as_mut() {
+                if holder.owner_id == owner_id {
+                    holder.needs_recovery = true;
+                    holder.last_recovery_ms = None;
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Refreshes heartbeat timestamps for active edits, active runtime operations, and
+    /// optionally the Play holder owned by `owner_id` in a single locked state update.
+    pub fn heartbeat_active_work(
+        &self,
+        studio_id: &str,
+        owner_id: &str,
+        edit_ids: &[String],
+        op_ids: &[String],
+        touch_holder: bool,
+    ) -> io::Result<()> {
+        if edit_ids.is_empty() && op_ids.is_empty() && !touch_holder {
+            return Ok(());
+        }
+        let (_, state_path) = self.paths(studio_id);
+        if !state_path.exists() {
+            return Ok(());
+        }
+        self.with_locked_state(studio_id, |state, now| {
+            for edit in state.active_edits.iter_mut() {
+                if edit.owner_id == owner_id && edit_ids.iter().any(|id| id == &edit.id) {
+                    edit.heartbeat_ms = now;
+                }
+            }
+            for op in state.active_ops.iter_mut() {
+                if op.owner_id == owner_id && op_ids.iter().any(|id| id == &op.id) {
+                    op.heartbeat_ms = now;
+                }
+            }
+            if touch_holder {
+                if let Some(holder) = state.holder.as_mut() {
+                    if holder.owner_id == owner_id && !holder.needs_recovery {
+                        holder.last_activity_ms = now;
+                    }
+                }
+            }
         })
     }
 
@@ -633,6 +863,11 @@ impl StudioQueue {
         tool: &str,
         target: &str,
     ) -> io::Result<String> {
+        let scope = if tool == "multi_edit" && !target.trim().is_empty() && target != "multi_edit" {
+            EditScope::Script
+        } else {
+            EditScope::Exclusive
+        };
         let id = format!("{}-{}", owner_id, EDIT_SEQ.fetch_add(1, Ordering::Relaxed));
         self.with_locked_state(studio_id, |state, now| {
             state.active_edits.push(ActiveEdit {
@@ -641,7 +876,9 @@ impl StudioQueue {
                 pid,
                 tool: tool.to_string(),
                 target: target.to_string(),
+                scope,
                 started_ms: now,
+                heartbeat_ms: now,
             });
         })?;
         Ok(id)
@@ -676,6 +913,9 @@ impl StudioQueue {
             if holder.owner_id != owner_id || holder.kind != HoldKind::ManualPlay {
                 return false;
             }
+            if holder.needs_recovery {
+                return false;
+            }
             let has_active_waiter = state
                 .waiters
                 .iter()
@@ -699,18 +939,33 @@ impl StudioQueue {
     }
 
     pub fn release_all_for_owner(&self, owner_id: &str) -> io::Result<()> {
+        self.cleanup_owner_on_exit(owner_id, &HashSet::new())
+    }
+
+    /// Cleans up all queue entries for `owner_id` when a proxy exits.
+    /// For any studio listed in `unstopped_studios` (where Play mode could not be verified stopped),
+    /// the holder is retained with `needs_recovery = true` instead of being unconditionally cleared.
+    pub fn cleanup_owner_on_exit(
+        &self,
+        owner_id: &str,
+        unstopped_studios: &HashSet<String>,
+    ) -> io::Result<()> {
         let studio_ids = self.discover_studio_ids()?;
         for studio_id in studio_ids {
             let _ = self.with_locked_state(&studio_id, |state, _| {
-                if state
-                    .holder
-                    .as_ref()
-                    .is_some_and(|h| h.owner_id == owner_id)
-                {
-                    state.holder = None;
+                if let Some(holder) = state.holder.as_mut() {
+                    if holder.owner_id == owner_id {
+                        if unstopped_studios.contains(&studio_id) || holder.needs_recovery {
+                            holder.needs_recovery = true;
+                            holder.last_recovery_ms = None;
+                        } else {
+                            state.holder = None;
+                        }
+                    }
                 }
                 state.waiters.retain(|w| w.owner_id != owner_id);
                 state.active_edits.retain(|e| e.owner_id != owner_id);
+                state.active_ops.retain(|o| o.owner_id != owner_id);
             });
         }
         Ok(())
@@ -825,11 +1080,21 @@ fn read_studio_id_hint(path: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn edits_conflict(a_scope: EditScope, a_target: &str, b_scope: EditScope, b_target: &str) -> bool {
+    if a_scope == EditScope::Exclusive || b_scope == EditScope::Exclusive {
+        return true;
+    }
+    let norm_a = normalize_edit_target(a_target);
+    let norm_b = normalize_edit_target(b_target);
+    norm_a.is_empty() || norm_b.is_empty() || norm_a == norm_b
+}
+
 fn prune_state(state: &mut QueueState, now: u64, config: &QueueConfig) {
-    if let Some(holder) = state.holder.as_ref() {
-        let expired = now.saturating_sub(holder.since_ms) > config.max_hold_ms;
-        if expired || !is_pid_alive(holder.pid) {
-            state.holder = None;
+    if let Some(holder) = state.holder.as_mut() {
+        let dead = !is_pid_alive(holder.pid);
+        let inactive_expired = now.saturating_sub(holder.last_activity_ms) > config.max_hold_ms;
+        if dead || inactive_expired {
+            holder.needs_recovery = true;
         }
     }
 
@@ -844,12 +1109,25 @@ fn prune_state(state: &mut QueueState, now: u64, config: &QueueConfig) {
     });
     state.waiters.sort_by_key(|w| w.seq);
 
-    let active_edit_stale_ms = config
+    let active_work_stale_ms = config
         .max_edit_wait_ms
         .max(ACTIVE_EDIT_MIN_STALE_MS)
         .min(config.max_hold_ms);
     state.active_edits.retain(|e| {
-        is_pid_alive(e.pid) && now.saturating_sub(e.started_ms) <= active_edit_stale_ms
+        let last_seen = if e.heartbeat_ms > 0 {
+            e.heartbeat_ms
+        } else {
+            e.started_ms
+        };
+        is_pid_alive(e.pid) && now.saturating_sub(last_seen) <= active_work_stale_ms
+    });
+    state.active_ops.retain(|o| {
+        let last_seen = if o.heartbeat_ms > 0 {
+            o.heartbeat_ms
+        } else {
+            o.started_ms
+        };
+        is_pid_alive(o.pid) && now.saturating_sub(last_seen) <= active_work_stale_ms
     });
 
     state
@@ -861,12 +1139,22 @@ fn prune_state(state: &mut QueueState, now: u64, config: &QueueConfig) {
     }
 }
 
-fn upsert_waiter(state: &mut QueueState, owner_id: &str, pid: u32, tool: &str, now: u64) -> u64 {
+fn upsert_waiter(
+    state: &mut QueueState,
+    owner_id: &str,
+    pid: u32,
+    tool: &str,
+    edit_scope: Option<EditScope>,
+    edit_target: Option<&str>,
+    now: u64,
+) -> u64 {
     if let Some(existing) = state.waiters.iter_mut().find(|w| w.owner_id == owner_id) {
         existing.pid = pid;
         existing.heartbeat_ms = now;
         existing.timed_out_at_ms = None;
         existing.tool = tool.to_string();
+        existing.edit_scope = edit_scope;
+        existing.edit_target = edit_target.map(str::to_string);
         return existing.seq;
     }
     let seq = state.next_seq.max(1);
@@ -879,6 +1167,8 @@ fn upsert_waiter(state: &mut QueueState, owner_id: &str, pid: u32, tool: &str, n
         heartbeat_ms: now,
         timed_out_at_ms: None,
         tool: tool.to_string(),
+        edit_scope,
+        edit_target: edit_target.map(str::to_string),
     });
     seq
 }
@@ -892,16 +1182,12 @@ fn min_active_waiter_seq(state: &QueueState) -> Option<u64> {
         .min()
 }
 
-fn edit_settle_remaining(
+fn edit_settle_cooldown_remaining(
     state: &QueueState,
     owner_id: &str,
     now: u64,
     config: &QueueConfig,
 ) -> Option<u64> {
-    let has_active_other = state.active_edits.iter().any(|e| e.owner_id != owner_id);
-    if has_active_other {
-        return Some(config.edit_settle_ms.max(50));
-    }
     let newest_other = state
         .recent_edits
         .iter()
@@ -952,27 +1238,44 @@ fn build_busy(
 
     let mut can_probe_manual_stop = false;
     let mut holder_idle_needs_force_stop = false;
+    let mut holder_needs_recovery = false;
     if let Some(holder) = state.holder.as_mut() {
-        let idle_ms = now.saturating_sub(holder.last_activity_ms);
-        let force_threshold = config
-            .idle_hold_ms
-            .saturating_add(config.idle_hold_ms.min(10_000));
-        if holder.kind == HoldKind::ManualPlay
-            && idle_ms >= force_threshold
-            && min_active_seq == Some(my_seq)
-        {
-            holder_idle_needs_force_stop = true;
-        }
-        let startup_settled =
-            holder.play_active || now.saturating_sub(holder.since_ms) >= PLAY_STARTUP_GRACE_MS;
-        if startup_settled
-            && idle_ms >= config.probe_interval_ms
-            && holder
-                .last_probe_ms
-                .is_none_or(|p| now.saturating_sub(p) >= config.probe_interval_ms)
-        {
-            holder.last_probe_ms = Some(now);
-            can_probe_manual_stop = true;
+        let recovery_interval_ms = config.probe_interval_ms.clamp(100, 2_000);
+        if holder.needs_recovery {
+            if min_active_seq == Some(my_seq)
+                && holder
+                    .last_recovery_ms
+                    .is_none_or(|t| now.saturating_sub(t) >= recovery_interval_ms)
+            {
+                holder.last_recovery_ms = Some(now);
+                holder_needs_recovery = true;
+            }
+        } else {
+            let idle_ms = now.saturating_sub(holder.last_activity_ms);
+            let force_threshold = config
+                .idle_hold_ms
+                .saturating_add(config.idle_hold_ms.min(10_000));
+            if holder.kind == HoldKind::ManualPlay
+                && idle_ms >= force_threshold
+                && min_active_seq == Some(my_seq)
+                && holder
+                    .last_recovery_ms
+                    .is_none_or(|t| now.saturating_sub(t) >= recovery_interval_ms)
+            {
+                holder.last_recovery_ms = Some(now);
+                holder_idle_needs_force_stop = true;
+            }
+            let startup_settled =
+                holder.play_active || now.saturating_sub(holder.since_ms) >= PLAY_STARTUP_GRACE_MS;
+            if startup_settled
+                && idle_ms >= config.probe_interval_ms
+                && holder
+                    .last_probe_ms
+                    .is_none_or(|p| now.saturating_sub(p) >= config.probe_interval_ms)
+            {
+                holder.last_probe_ms = Some(now);
+                can_probe_manual_stop = true;
+            }
         }
     }
 
@@ -982,6 +1285,7 @@ fn build_busy(
         queue_len,
         can_probe_manual_stop,
         holder_idle_needs_force_stop,
+        holder_needs_recovery,
     }
 }
 
@@ -1385,5 +1689,248 @@ mod tests {
         assert_send_sync::<StudioQueue>();
         assert_send_sync::<QueueConfig>();
         assert_send_sync::<QueueState>();
+    }
+
+    #[test]
+    fn conflicting_edits_serialize_while_distinct_scripts_run_in_parallel() {
+        let (q, dir) = temp_queue("edit-conflicts");
+        let pid = std::process::id();
+
+        let (o_a, id_a) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "A",
+                pid,
+                "multi_edit",
+                "game.ServerScriptService.Combat",
+                EditScope::Script,
+            )
+            .unwrap();
+        assert!(matches!(o_a, AcquireOutcome::Granted { .. }));
+        let id_a = id_a.unwrap();
+
+        // Same script via normalized path -> blocked
+        let (o_b, id_b) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "B",
+                pid,
+                "multi_edit",
+                "ServerScriptService/Combat",
+                EditScope::Script,
+            )
+            .unwrap();
+        assert!(matches!(o_b, AcquireOutcome::Busy { .. }));
+        assert!(id_b.is_none());
+
+        // Different script -> allowed concurrently!
+        let (o_c, id_c) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "C",
+                pid,
+                "multi_edit",
+                "ServerScriptService.Shop",
+                EditScope::Script,
+            )
+            .unwrap();
+        assert!(matches!(o_c, AcquireOutcome::Granted { .. }));
+        let id_c = id_c.unwrap();
+
+        // Place-wide exclusive edit -> blocked while any edit is active
+        let (o_d, id_d) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "D",
+                pid,
+                "execute_luau",
+                "workspace.Gravity = 50",
+                EditScope::Exclusive,
+            )
+            .unwrap();
+        assert!(matches!(o_d, AcquireOutcome::Busy { .. }));
+        assert!(id_d.is_none());
+
+        // Finish A -> B (queued before D) can now acquire Combat even while C edits Shop
+        q.end_edit("s1", &id_a, true).unwrap();
+        let (o_b2, id_b2) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "B",
+                pid,
+                "multi_edit",
+                "ServerScriptService/Combat",
+                EditScope::Script,
+            )
+            .unwrap();
+        assert!(matches!(o_b2, AcquireOutcome::Granted { .. }));
+        let id_b2 = id_b2.unwrap();
+
+        // Finish B & C -> D can now acquire Exclusive
+        q.end_edit("s1", &id_b2, true).unwrap();
+        q.end_edit("s1", &id_c, true).unwrap();
+        let (o_d2, id_d2) = q
+            .try_begin_edit_scoped(
+                "s1",
+                "D",
+                pid,
+                "execute_luau",
+                "workspace.Gravity = 50",
+                EditScope::Exclusive,
+            )
+            .unwrap();
+        assert!(matches!(o_d2, AcquireOutcome::Granted { .. }));
+        assert!(id_d2.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_op_blocks_play_start_even_without_settle_wait() {
+        let (q, dir) = temp_queue("active-op-blocks-play");
+        let pid = std::process::id();
+
+        let (o_op, op_id) = q
+            .try_begin_runtime_op("s1", "A", pid, "screen_capture")
+            .unwrap();
+        assert!(matches!(o_op, AcquireOutcome::Granted { .. }));
+        let op_id = op_id.unwrap();
+
+        // Play must wait even when wait_for_settle=false while an active runtime op is in flight
+        assert!(matches!(
+            q.try_acquire_play("s1", "B", pid, HoldKind::Playtest, "playtest", false)
+                .unwrap(),
+            AcquireOutcome::WaitingForEdits {
+                has_active_work: true,
+                ..
+            }
+        ));
+
+        q.end_runtime_op("s1", &op_id).unwrap();
+        assert!(matches!(
+            q.try_acquire_play("s1", "B", pid, HoldKind::Playtest, "playtest", true)
+                .unwrap(),
+            AcquireOutcome::Granted { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_or_inactive_holder_marks_needs_recovery_while_active_long_session_stays_held() {
+        let (_q, dir) = temp_queue("recovery-not-drop");
+        let mut cfg = QueueConfig::with_state_dir(dir.clone());
+        cfg.max_hold_ms = 500;
+        let q = StudioQueue::new(cfg);
+        let pid = std::process::id();
+
+        // 1. Live holder whose since_ms is older than max_hold_ms, but last_activity_ms is fresh
+        let now = now_ms();
+        let active_long = QueueState {
+            studio_id: "s1".into(),
+            holder: Some(Holder {
+                owner_id: "active-agent".into(),
+                pid,
+                kind: HoldKind::ManualPlay,
+                since_ms: now.saturating_sub(2_000),
+                last_activity_ms: now,
+                last_probe_ms: None,
+                play_active: true,
+                needs_recovery: false,
+                last_recovery_ms: None,
+            }),
+            waiters: Vec::new(),
+            active_edits: Vec::new(),
+            active_ops: Vec::new(),
+            recent_edits: Vec::new(),
+            next_seq: 1,
+        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("s1.json"),
+            serde_json::to_vec_pretty(&active_long).unwrap(),
+        )
+        .unwrap();
+        let inspected = q.inspect("s1").unwrap();
+        let h = inspected.holder.expect("live active holder must stay held");
+        assert!(
+            !h.needs_recovery,
+            "active long-running session must not lose lock"
+        );
+
+        // 2. Dead PID holder must stay in state with needs_recovery = true (never silently dropped)
+        let dead_state = QueueState {
+            studio_id: "s2".into(),
+            holder: Some(Holder {
+                owner_id: "crashed-agent".into(),
+                pid: 999_999_999,
+                kind: HoldKind::Playtest,
+                since_ms: now,
+                last_activity_ms: now,
+                last_probe_ms: None,
+                play_active: true,
+                needs_recovery: false,
+                last_recovery_ms: None,
+            }),
+            waiters: Vec::new(),
+            active_edits: Vec::new(),
+            active_ops: Vec::new(),
+            recent_edits: Vec::new(),
+            next_seq: 1,
+        };
+        fs::write(
+            dir.join("s2.json"),
+            serde_json::to_vec_pretty(&dead_state).unwrap(),
+        )
+        .unwrap();
+        let inspected_dead = q.inspect("s2").unwrap();
+        let h_dead = inspected_dead
+            .holder
+            .expect("dead holder must wait for verified recovery");
+        assert!(h_dead.needs_recovery);
+
+        let outcome = q
+            .try_acquire_play("s2", "B", pid, HoldKind::Playtest, "playtest", false)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            AcquireOutcome::Busy {
+                holder_needs_recovery: true,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_edit_heartbeat_prevents_premature_expiration() {
+        let (_q, dir) = temp_queue("edit-heartbeat");
+        let mut cfg = QueueConfig::with_state_dir(dir.clone());
+        cfg.max_hold_ms = 180;
+        let q = StudioQueue::new(cfg);
+        let pid = std::process::id();
+
+        let (_, edit_id) = q
+            .try_begin_edit("s1", "A", pid, "generate_mesh", "generate_mesh")
+            .unwrap();
+        let edit_id = edit_id.unwrap();
+
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(65));
+            q.heartbeat_active_work("s1", "A", std::slice::from_ref(&edit_id), &[], false)
+                .unwrap();
+        }
+        assert_eq!(
+            q.inspect("s1").unwrap().active_edits.len(),
+            1,
+            "heartbeated edit must remain active past stale window"
+        );
+
+        thread::sleep(Duration::from_millis(240));
+        assert!(
+            q.inspect("s1").unwrap().active_edits.is_empty(),
+            "unheartbeated stale edit must eventually be pruned"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

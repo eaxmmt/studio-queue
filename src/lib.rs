@@ -24,6 +24,6 @@ pub mod tools;
 
 pub use proxy::{run_proxy, run_proxy_with_options, ProxyOptions};
 pub use queue::{
-    default_state_dir, AcquireOutcome, ActiveEdit, EditRecord, HoldKind, Holder, QueueConfig,
-    QueueState, StudioQueue, Waiter,
+    default_state_dir, AcquireOutcome, ActiveEdit, ActiveOp, EditRecord, EditScope, HoldKind,
+    Holder, QueueConfig, QueueState, StudioQueue, Waiter,
 };

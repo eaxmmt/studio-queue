@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 
+use crate::queue::EditScope;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolClass {
     NonBlocking,
@@ -115,6 +117,225 @@ pub fn extract_edit_target(name: &str, args: Option<&Value>) -> String {
         }
     }
     name.to_string()
+}
+
+pub fn extract_edit_scope(name: &str, args: Option<&Value>) -> EditScope {
+    if name == "multi_edit"
+        && args
+            .and_then(|a| a.get("file_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        EditScope::Script
+    } else {
+        EditScope::Exclusive
+    }
+}
+
+pub fn normalize_edit_target(target: &str) -> String {
+    let normalized = target
+        .trim()
+        .replace(['\\', '/'], ".")
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+        .to_ascii_lowercase();
+    normalized
+        .strip_prefix("game.")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioMode {
+    Edit,
+    Play,
+    Unknown,
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn parse_mode_str(val: &str) -> StudioMode {
+    let lower = val.trim().to_ascii_lowercase();
+    let has_edit = contains_word(&lower, "edit");
+    let has_play = contains_word(&lower, "play")
+        || contains_word(&lower, "playing")
+        || contains_word(&lower, "playtest")
+        || contains_word(&lower, "run")
+        || contains_word(&lower, "running");
+    match (has_edit, has_play) {
+        (true, false) => StudioMode::Edit,
+        (false, true) => StudioMode::Play,
+        _ => StudioMode::Unknown,
+    }
+}
+
+fn parse_studio_mode_json(val: &Value) -> Option<StudioMode> {
+    let obj = val.as_object()?;
+    let mut mode_signal: Option<StudioMode> = None;
+    let mut dm_edit = false;
+    let mut dm_play = false;
+
+    for (k, v) in obj {
+        let key = k.to_ascii_lowercase();
+        if key == "mode"
+            || key == "studio_mode"
+            || key == "current_studio_mode"
+            || key == "studiomode"
+            || key == "currentstudiomode"
+        {
+            if let Some(s) = v.as_str() {
+                let parsed = parse_mode_str(s);
+                if parsed != StudioMode::Unknown {
+                    mode_signal = Some(parsed);
+                }
+            }
+        } else if key == "is_playing"
+            || key == "isplaying"
+            || key == "playing"
+            || key == "in_play_mode"
+            || key == "inplaymode"
+        {
+            if let Some(b) = v.as_bool() {
+                mode_signal = Some(if b {
+                    StudioMode::Play
+                } else {
+                    StudioMode::Edit
+                });
+            }
+        } else if key.contains("datamodel") {
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let lower = s.to_ascii_lowercase();
+                        if contains_word(&lower, "client") || contains_word(&lower, "server") {
+                            dm_play = true;
+                        }
+                        if contains_word(&lower, "edit") {
+                            dm_edit = true;
+                        }
+                    }
+                }
+            } else if let Some(s) = v.as_str() {
+                let lower = s.to_ascii_lowercase();
+                if contains_word(&lower, "client") || contains_word(&lower, "server") {
+                    dm_play = true;
+                }
+                if contains_word(&lower, "edit") {
+                    dm_edit = true;
+                }
+            }
+        }
+    }
+
+    match mode_signal {
+        Some(StudioMode::Play) => Some(StudioMode::Play),
+        Some(StudioMode::Edit) => Some(if dm_play {
+            StudioMode::Unknown
+        } else {
+            StudioMode::Edit
+        }),
+        _ => {
+            if dm_play {
+                Some(StudioMode::Play)
+            } else if dm_edit {
+                Some(StudioMode::Edit)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Parses Roblox Studio's `get_studio_state` text or JSON output into a [`StudioMode`].
+/// Conservative on ambiguity or unrecognized output: returns [`StudioMode::Unknown`].
+pub fn parse_studio_mode(text: &str) -> StudioMode {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return StudioMode::Unknown;
+    }
+
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(mode) = parse_studio_mode_json(&val) {
+                return mode;
+            }
+        }
+    }
+
+    let mut saw_edit = false;
+    let mut saw_play = false;
+    let mut dm_edit = false;
+    let mut dm_play = false;
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some((key, val)) = lower.split_once(':') {
+            let key = key.trim();
+            let val = val.trim();
+            if key.contains("datamodel") || key.contains("data model") {
+                if contains_word(val, "client") || contains_word(val, "server") {
+                    dm_play = true;
+                }
+                if contains_word(val, "edit") {
+                    dm_edit = true;
+                }
+            } else if contains_word(key, "mode") {
+                match parse_mode_str(val) {
+                    StudioMode::Edit => saw_edit = true,
+                    StudioMode::Play => saw_play = true,
+                    StudioMode::Unknown => {}
+                }
+            } else if key.contains("playing") {
+                if contains_word(val, "true") || contains_word(val, "yes") {
+                    saw_play = true;
+                } else if contains_word(val, "false") || contains_word(val, "no") {
+                    saw_edit = true;
+                }
+            }
+        } else {
+            if lower.contains("in edit mode") || lower.contains("mode is edit") {
+                saw_edit = true;
+            }
+            if lower.contains("in play mode")
+                || lower.contains("mode is play")
+                || lower.contains("currently playing")
+            {
+                saw_play = true;
+            }
+        }
+    }
+
+    match (saw_edit, saw_play) {
+        (false, true) => StudioMode::Play,
+        (true, false) => {
+            if dm_play {
+                StudioMode::Unknown
+            } else {
+                StudioMode::Edit
+            }
+        }
+        (true, true) => StudioMode::Unknown,
+        (false, false) => {
+            if dm_play {
+                StudioMode::Play
+            } else if dm_edit {
+                StudioMode::Edit
+            } else {
+                StudioMode::Unknown
+            }
+        }
+    }
 }
 
 pub fn playtest_tool_schema() -> Value {
@@ -260,6 +481,78 @@ mod tests {
                 Some(&json!({"code": "\n  print('hi')\nprint('bye')"}))
             ),
             "print('hi')"
+        );
+        assert_eq!(
+            extract_edit_scope(
+                "multi_edit",
+                Some(&json!({"file_path": "game.ServerScriptService.Main"}))
+            ),
+            EditScope::Script
+        );
+        assert_eq!(extract_edit_scope("multi_edit", None), EditScope::Exclusive);
+        assert_eq!(
+            extract_edit_scope("execute_luau", Some(&json!({"datamodel_type": "Edit"}))),
+            EditScope::Exclusive
+        );
+        assert_eq!(
+            normalize_edit_target("game.ServerScriptService.Main"),
+            normalize_edit_target("ServerScriptService/Main")
+        );
+        assert_eq!(
+            normalize_edit_target("  Game\\ReplicatedStorage\\Util  "),
+            "replicatedstorage.util"
+        );
+    }
+
+    #[test]
+    fn parses_varied_studio_mode_formats() {
+        assert_eq!(
+            parse_studio_mode("- Current Studio Mode: Edit"),
+            StudioMode::Edit
+        );
+        assert_eq!(
+            parse_studio_mode(
+                "- Current Studio Mode: Play\n- Available DataModels: Client, Server"
+            ),
+            StudioMode::Play
+        );
+        assert_eq!(
+            parse_studio_mode("Studio Mode: edit\nAvailable DataModels: Edit"),
+            StudioMode::Edit
+        );
+        assert_eq!(
+            parse_studio_mode("Available DataModels: Edit"),
+            StudioMode::Edit
+        );
+        assert_eq!(
+            parse_studio_mode("Available DataModels: Client, Server"),
+            StudioMode::Play
+        );
+        assert_eq!(
+            parse_studio_mode(
+                r#"{"current_studio_mode": "Edit", "available_datamodels": ["Edit"]}"#
+            ),
+            StudioMode::Edit
+        );
+        assert_eq!(
+            parse_studio_mode(r#"{"is_playing": true}"#),
+            StudioMode::Play
+        );
+        assert_eq!(
+            parse_studio_mode("Studio is currently in Edit mode."),
+            StudioMode::Edit
+        );
+        assert_eq!(
+            parse_studio_mode("Studio is currently in Play mode."),
+            StudioMode::Play
+        );
+        assert_eq!(
+            parse_studio_mode("Current Studio Mode: Edit\nAvailable DataModels: Client, Server"),
+            StudioMode::Unknown
+        );
+        assert_eq!(
+            parse_studio_mode("Error: studio not connected"),
+            StudioMode::Unknown
         );
     }
 }

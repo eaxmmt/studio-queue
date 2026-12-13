@@ -9,6 +9,11 @@ use crate::queue::{format_recent_edits_notice, EditRecord, StudioQueue};
 const MAX_CONSOLE_LINES: usize = 200;
 const MAX_STACK_FRAMES: usize = 32;
 
+pub struct PlaytestOutcome {
+    pub response: Option<Value>,
+    pub play_stopped: bool,
+}
+
 pub async fn run_playtest(
     client: &InternalClient,
     queue: &StudioQueue,
@@ -17,7 +22,7 @@ pub async fn run_playtest(
     args: Option<&Value>,
     recent_other_edits: &[EditRecord],
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Option<Value> {
+) -> PlaytestOutcome {
     let started = Instant::now();
     let wait_seconds = args
         .and_then(|a| a.get("wait_seconds"))
@@ -48,10 +53,13 @@ pub async fn run_playtest(
     });
     let start_res = client.call_tool("start_stop_play", start_args).await;
     if let Err(err) = check_tool_result(&start_res) {
-        return Some(json!({
-            "content": [{ "type": "text", "text": format!("Playtest failed to start: {err}") }],
-            "isError": true
-        }));
+        return PlaytestOutcome {
+            response: Some(json!({
+                "content": [{ "type": "text", "text": format!("Playtest failed to start: {err}") }],
+                "isError": true
+            })),
+            play_stopped: true,
+        };
     }
 
     let _ = queue.mark_play_active(studio_id, owner_id);
@@ -324,10 +332,21 @@ pub async fn run_playtest(
         "studio_id": studio_id,
     });
     let stop_res = client.call_tool("start_stop_play", stop_args).await;
-    let stop_error = check_tool_result(&stop_res).err();
+    let mut stop_error = check_tool_result(&stop_res).err();
+    let mut play_stopped = stop_error.is_none();
+    if stop_error.is_some() && client.probe_is_edit_mode(studio_id).await {
+        stop_error = None;
+        play_stopped = true;
+    }
+    if stop_error.is_some() {
+        had_error = true;
+    }
 
     if cancelled {
-        return None;
+        return PlaytestOutcome {
+            response: None,
+            play_stopped,
+        };
     }
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -385,10 +404,13 @@ pub async fn run_playtest(
     let mut content = vec![json!({ "type": "text", "text": summary.trim_end() })];
     content.extend(images);
 
-    Some(json!({
-        "content": content,
-        "isError": had_error
-    }))
+    PlaytestOutcome {
+        response: Some(json!({
+            "content": content,
+            "isError": had_error
+        })),
+        play_stopped,
+    }
 }
 
 async fn sleep_cancellable(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
@@ -424,7 +446,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn check_tool_result(res: &Result<Value, String>) -> Result<Value, String> {
+pub(crate) fn check_tool_result(res: &Result<Value, String>) -> Result<Value, String> {
     match res {
         Err(e) => Err(e.clone()),
         Ok(val) => {

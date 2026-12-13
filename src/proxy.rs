@@ -11,14 +11,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
-use crate::playtest::{extract_text, run_playtest};
+use crate::playtest::{check_tool_result, extract_text, run_playtest};
 use crate::process::ChildProcessGuard;
 use crate::queue::{
-    format_recent_edits_notice, AcquireOutcome, EditRecord, HoldKind, QueueConfig, StudioQueue,
+    format_recent_edits_notice, AcquireOutcome, EditRecord, EditScope, HoldKind, QueueConfig,
+    StudioQueue,
 };
 use crate::tools::{
-    classify_tool, extract_edit_target, extract_optional_studio_id, extract_studio_id,
-    playtest_tool_schema, ToolClass,
+    classify_tool, extract_edit_scope, extract_edit_target, extract_optional_studio_id,
+    extract_studio_id, parse_studio_mode, playtest_tool_schema, StudioMode, ToolClass,
 };
 
 const INTERNAL_PREFIX: &str = "__sq_";
@@ -102,6 +103,62 @@ impl InternalClient {
             }
         }
     }
+
+    pub async fn probe_studio_mode(&self, studio_id: &str) -> StudioMode {
+        let Ok(val) = self
+            .call_tool_with_timeout(
+                "get_studio_state",
+                Value::Object(studio_arg_obj(studio_id)),
+                Duration::from_secs(10),
+            )
+            .await
+        else {
+            return StudioMode::Unknown;
+        };
+        if val.get("isError").and_then(Value::as_bool) == Some(true) {
+            return StudioMode::Unknown;
+        }
+        parse_studio_mode(&extract_text(&val))
+    }
+
+    pub async fn probe_is_edit_mode(&self, studio_id: &str) -> bool {
+        self.probe_studio_mode(studio_id).await == StudioMode::Edit
+    }
+
+    /// Sends `start_stop_play(is_start: false)` and verifies Studio stopped.
+    /// Returns `Ok(())` only if stop succeeded or `get_studio_state` confirms Edit mode.
+    pub async fn stop_play_and_verify(
+        &self,
+        studio_id: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let res = self
+            .call_tool_with_timeout("start_stop_play", stop_play_args(studio_id), timeout)
+            .await;
+        match check_tool_result(&res) {
+            Ok(_) => Ok(()),
+            Err(stop_err) => {
+                if self.probe_is_edit_mode(studio_id).await {
+                    Ok(())
+                } else {
+                    Err(stop_err)
+                }
+            }
+        }
+    }
+
+    /// Verifies Studio is in Edit mode, stopping Play mode if necessary.
+    /// Returns `Ok(())` only when Studio is confirmed back in Edit mode.
+    pub async fn recover_studio_to_edit(
+        &self,
+        studio_id: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.probe_is_edit_mode(studio_id).await {
+            return Ok(());
+        }
+        self.stop_play_and_verify(studio_id, timeout).await
+    }
 }
 
 struct PendingPlayCall {
@@ -113,6 +170,11 @@ struct PendingPlayCall {
 struct PendingEditCall {
     studio_id: String,
     edit_id: String,
+}
+
+struct PendingOpCall {
+    studio_id: String,
+    op_id: String,
 }
 
 struct ActiveRequest {
@@ -130,9 +192,11 @@ struct ProxyState {
     internal_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     play_calls: Mutex<HashMap<String, PendingPlayCall>>,
     edit_calls: Mutex<HashMap<String, PendingEditCall>>,
+    op_calls: Mutex<HashMap<String, PendingOpCall>>,
     tools_list_ids: Mutex<HashSet<String>>,
     active_requests: Mutex<HashMap<String, ActiveRequest>>,
     held_studios: Mutex<HashSet<String>>,
+    active_playtests: Mutex<HashSet<String>>,
     playtest_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     active_waiters: Mutex<HashMap<String, usize>>,
 }
@@ -148,6 +212,44 @@ impl ProxyState {
 
     fn held_studios_snapshot(&self) -> Vec<String> {
         lock_unpoison(&self.held_studios).iter().cloned().collect()
+    }
+
+    fn mark_playtest_active(&self, studio_id: &str) {
+        lock_unpoison(&self.active_playtests).insert(studio_id.to_string());
+    }
+
+    fn unmark_playtest_active(&self, studio_id: &str) {
+        lock_unpoison(&self.active_playtests).remove(studio_id);
+    }
+
+    /// Collects per-studio active edit IDs, runtime op IDs, and whether the holder should have
+    /// its activity timestamp refreshed (true during an active playtest or in-flight edit/op).
+    fn active_work_snapshot(&self) -> HashMap<String, (Vec<String>, Vec<String>, bool)> {
+        let mut by_studio: HashMap<String, (Vec<String>, Vec<String>, bool)> = HashMap::new();
+        {
+            let edits = lock_unpoison(&self.edit_calls);
+            for ec in edits.values() {
+                let entry = by_studio.entry(ec.studio_id.clone()).or_default();
+                entry.0.push(ec.edit_id.clone());
+                entry.2 = true;
+            }
+        }
+        {
+            let ops = lock_unpoison(&self.op_calls);
+            for oc in ops.values() {
+                let entry = by_studio.entry(oc.studio_id.clone()).or_default();
+                entry.1.push(oc.op_id.clone());
+                entry.2 = true;
+            }
+        }
+        {
+            let playtests = lock_unpoison(&self.active_playtests);
+            for studio_id in playtests.iter() {
+                let entry = by_studio.entry(studio_id.clone()).or_default();
+                entry.2 = true;
+            }
+        }
+        by_studio
     }
 
     fn playtest_lock_for(&self, studio_id: &str) -> Arc<AsyncMutex<()>> {
@@ -387,9 +489,11 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
         internal_pending,
         play_calls: Mutex::new(HashMap::new()),
         edit_calls: Mutex::new(HashMap::new()),
+        op_calls: Mutex::new(HashMap::new()),
         tools_list_ids: Mutex::new(HashSet::new()),
         active_requests: Mutex::new(HashMap::new()),
         held_studios: Mutex::new(HashSet::new()),
+        active_playtests: Mutex::new(HashSet::new()),
         playtest_locks: Mutex::new(HashMap::new()),
         active_waiters: Mutex::new(HashMap::new()),
     });
@@ -435,7 +539,8 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
         }
     });
 
-    // Idle eviction watchdog (zero disk I/O while this proxy holds no Play locks)
+    // Watchdog: heartbeats in-flight edits/ops/playtests and self-evicts idle manual Play locks.
+    // Performs zero disk I/O while this proxy holds no locks and has no in-flight work.
     let state_wd = state.clone();
     let watchdog = tokio::spawn(async move {
         let idle_ms = state_wd.queue.config().idle_hold_ms;
@@ -444,6 +549,16 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            let active_work = state_wd.active_work_snapshot();
+            for (studio_id, (edit_ids, op_ids, touch_holder)) in active_work {
+                let _ = state_wd.queue.heartbeat_active_work(
+                    &studio_id,
+                    &state_wd.owner_id,
+                    &edit_ids,
+                    &op_ids,
+                    touch_holder,
+                );
+            }
             let studios = state_wd.held_studios_snapshot();
             if studios.is_empty() {
                 continue;
@@ -454,14 +569,23 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
                     .should_self_evict_idle(&studio_id, &state_wd.owner_id)
                     .unwrap_or(false)
                 {
-                    let _ = state_wd
+                    match state_wd
                         .internal
-                        .call_tool("start_stop_play", stop_play_args(&studio_id))
-                        .await;
-                    let _ = state_wd
-                        .queue
-                        .release_holder(&studio_id, &state_wd.owner_id);
-                    state_wd.unmark_held(&studio_id);
+                        .stop_play_and_verify(&studio_id, Duration::from_secs(10))
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = state_wd
+                                .queue
+                                .release_holder(&studio_id, &state_wd.owner_id);
+                            state_wd.unmark_held(&studio_id);
+                        }
+                        Err(_) => {
+                            let _ = state_wd
+                                .queue
+                                .mark_holder_needs_recovery(&studio_id, &state_wd.owner_id);
+                        }
+                    }
                 }
             }
         }
@@ -502,26 +626,35 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
         }
     }
 
-    // Best-effort Play stop if this proxy is exiting while still holding Play mode so
-    // Studio isn't left stuck in Play for the next agent.
+    // Best-effort verified Play stop if this proxy is exiting while still holding Play mode so
+    // Studio isn't left stuck in Play for the next agent. If stopping fails or upstream exited
+    // unexpectedly, mark the holder as needing recovery instead of clearing it blindly.
+    let mut unstopped_studios = HashSet::new();
     if child_still_running {
         let held = state.held_studios_snapshot();
         for studio_id in held {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                state
-                    .internal
-                    .call_tool("start_stop_play", stop_play_args(&studio_id)),
-            )
-            .await;
-            state.unmark_held(&studio_id);
+            match state
+                .internal
+                .stop_play_and_verify(&studio_id, Duration::from_secs(2))
+                .await
+            {
+                Ok(()) => state.unmark_held(&studio_id),
+                Err(_) => {
+                    unstopped_studios.insert(studio_id);
+                }
+            }
         }
     } else {
+        for studio_id in state.held_studios_snapshot() {
+            unstopped_studios.insert(studio_id);
+        }
         // Give child_reader a brief chance to flush any final stdout messages before exit.
         let _ = tokio::time::timeout(Duration::from_millis(200), &mut child_reader).await;
     }
 
-    let _ = state.queue.release_all_for_owner(&state.owner_id);
+    let _ = state
+        .queue
+        .cleanup_owner_on_exit(&state.owner_id, &unstopped_studios);
     if child_still_running {
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -582,14 +715,21 @@ fn handle_client_line(state: &Arc<ProxyState>, raw_line: String) {
                     true
                 }
             };
-            // Clean up any tracked active edit if the client cancelled a forwarded edit,
-            // since MCP servers may omit responses to cancelled requests.
+            // Clean up any tracked active edit or runtime op if the client cancelled a forwarded
+            // request, since MCP servers may omit responses to cancelled requests.
             let cancelled_edit = {
                 let mut map = lock_unpoison(&state.edit_calls);
                 map.remove(&key)
             };
             if let Some(ec) = cancelled_edit {
                 let _ = state.queue.end_edit(&ec.studio_id, &ec.edit_id, false);
+            }
+            let cancelled_op = {
+                let mut map = lock_unpoison(&state.op_calls);
+                map.remove(&key)
+            };
+            if let Some(oc) = cancelled_op {
+                let _ = state.queue.end_runtime_op(&oc.studio_id, &oc.op_id);
             }
             if forwarded {
                 let _ = state.child_tx.send(format!("{raw_line}\n"));
@@ -798,7 +938,8 @@ async fn handle_tool_call(
                         return;
                     }
                     state.mark_held(&explicit_studio_id);
-                    let result = run_playtest(
+                    state.mark_playtest_active(&explicit_studio_id);
+                    let outcome = run_playtest(
                         &state.internal,
                         &state.queue,
                         &state.owner_id,
@@ -808,12 +949,19 @@ async fn handle_tool_call(
                         &mut cancel_rx,
                     )
                     .await;
-                    let _ = state
-                        .queue
-                        .release_holder(&explicit_studio_id, &state.owner_id);
-                    state.unmark_held(&explicit_studio_id);
+                    state.unmark_playtest_active(&explicit_studio_id);
+                    if outcome.play_stopped {
+                        let _ = state
+                            .queue
+                            .release_holder(&explicit_studio_id, &state.owner_id);
+                        state.unmark_held(&explicit_studio_id);
+                    } else {
+                        let _ = state
+                            .queue
+                            .mark_holder_needs_recovery(&explicit_studio_id, &state.owner_id);
+                    }
                     remove_active_request(&state, &key);
-                    if let Some(res) = result {
+                    if let Some(res) = outcome.response {
                         let resp = json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -840,11 +988,20 @@ async fn handle_tool_call(
         }
         ToolClass::Edit => {
             let target = extract_edit_target(&tool_name, args.as_ref());
-            let scope = state.enter_wait(&studio_id);
-            match wait_for_begin_edit(&state, &studio_id, &tool_name, &target, &mut cancel_rx).await
+            let scope = extract_edit_scope(&tool_name, args.as_ref());
+            let scope_guard = state.enter_wait(&studio_id);
+            match wait_for_begin_edit(
+                &state,
+                &studio_id,
+                &tool_name,
+                &target,
+                scope,
+                &mut cancel_rx,
+            )
+            .await
             {
                 EditWaitResult::Granted(edit_id) => {
-                    drop(scope);
+                    drop(scope_guard);
                     if !mark_forwarded(&state, &key) {
                         if let Some(eid) = edit_id {
                             let _ = state.queue.end_edit(&studio_id, &eid, false);
@@ -858,16 +1015,16 @@ async fn handle_tool_call(
                     let _ = state.child_tx.send(format!("{raw_line}\n"));
                 }
                 EditWaitResult::TimedOut(msg) => {
-                    drop(scope);
+                    drop(scope_guard);
                     remove_active_request(&state, &key);
                     send_tool_error(&state.stdout_tx, &id, &msg);
                 }
                 EditWaitResult::Cancelled => {
-                    scope.cancel_cleanup();
+                    scope_guard.cancel_cleanup();
                     remove_active_request(&state, &key);
                 }
                 EditWaitResult::Error(msg) => {
-                    drop(scope);
+                    drop(scope_guard);
                     remove_active_request(&state, &key);
                     send_tool_error(&state.stdout_tx, &id, &msg);
                 }
@@ -875,25 +1032,31 @@ async fn handle_tool_call(
         }
         ToolClass::RuntimeBlocking => {
             let scope = state.enter_wait(&studio_id);
-            match wait_for_pass_through(&state, &studio_id, &tool_name, false, &mut cancel_rx).await
-            {
-                WaitResult::Granted(_) => {
+            match wait_for_begin_runtime_op(&state, &studio_id, &tool_name, &mut cancel_rx).await {
+                OpWaitResult::Granted(op_id) => {
                     drop(scope);
                     if !mark_forwarded(&state, &key) {
+                        if let Some(oid) = op_id {
+                            let _ = state.queue.end_runtime_op(&studio_id, &oid);
+                        }
                         return;
+                    }
+                    if let Some(op_id) = op_id {
+                        let mut map = lock_unpoison(&state.op_calls);
+                        map.insert(key.clone(), PendingOpCall { studio_id, op_id });
                     }
                     let _ = state.child_tx.send(format!("{raw_line}\n"));
                 }
-                WaitResult::TimedOut(msg) => {
+                OpWaitResult::TimedOut(msg) => {
                     drop(scope);
                     remove_active_request(&state, &key);
                     send_tool_error(&state.stdout_tx, &id, &msg);
                 }
-                WaitResult::Cancelled => {
+                OpWaitResult::Cancelled => {
                     scope.cancel_cleanup();
                     remove_active_request(&state, &key);
                 }
-                WaitResult::Error(msg) => {
+                OpWaitResult::Error(msg) => {
                     drop(scope);
                     remove_active_request(&state, &key);
                     send_tool_error(&state.stdout_tx, &id, &msg);
@@ -939,10 +1102,25 @@ enum EditWaitResult {
     Error(String),
 }
 
+enum OpWaitResult {
+    Granted(Option<String>),
+    TimedOut(String),
+    Cancelled,
+    Error(String),
+}
+
 enum BusyAction {
     Continue,
     TimedOut(String),
     Cancelled,
+}
+
+fn format_grace_duration(grace_ms: u64) -> String {
+    if grace_ms >= 1000 {
+        format!("{}s", grace_ms.div_ceil(1000))
+    } else {
+        format!("{grace_ms}ms")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -954,32 +1132,50 @@ async fn handle_busy_outcome(
     queue_len: usize,
     can_probe_manual_stop: bool,
     holder_idle_needs_force_stop: bool,
+    holder_needs_recovery: bool,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> BusyAction {
+    if holder_needs_recovery {
+        if let Some(h) = holder.as_ref() {
+            let recovered = tokio::select! {
+                res = state.internal.recover_studio_to_edit(studio_id, Duration::from_secs(10)) => Some(res),
+                _ = wait_cancelled(cancel_rx) => None,
+            };
+            match recovered {
+                None => return BusyAction::Cancelled,
+                Some(Ok(())) => {
+                    let _ = state
+                        .queue
+                        .clear_holder_if_matches(studio_id, &h.owner_id, h.since_ms);
+                    return BusyAction::Continue;
+                }
+                Some(Err(_)) => {}
+            }
+        }
+    }
     if holder_idle_needs_force_stop {
         if let Some(h) = holder.as_ref() {
-            let _ = state
-                .internal
-                .call_tool_with_timeout(
-                    "start_stop_play",
-                    stop_play_args(studio_id),
-                    Duration::from_secs(10),
-                )
-                .await;
-            let _ = state
-                .queue
-                .clear_holder_if_matches(studio_id, &h.owner_id, h.since_ms);
-            if *cancel_rx.borrow() {
-                return BusyAction::Cancelled;
+            let stopped = tokio::select! {
+                res = state.internal.stop_play_and_verify(studio_id, Duration::from_secs(10)) => Some(res),
+                _ = wait_cancelled(cancel_rx) => None,
+            };
+            match stopped {
+                None => return BusyAction::Cancelled,
+                Some(Ok(())) => {
+                    let _ = state
+                        .queue
+                        .clear_holder_if_matches(studio_id, &h.owner_id, h.since_ms);
+                    return BusyAction::Continue;
+                }
+                Some(Err(_)) => {}
             }
-            return BusyAction::Continue;
         }
     }
     if can_probe_manual_stop {
         if let Some(h) = holder.as_ref() {
             let is_edit = tokio::select! {
-                res = probe_is_edit_mode(&state.internal, studio_id) => Some(res),
+                res = state.internal.probe_is_edit_mode(studio_id) => Some(res),
                 _ = wait_cancelled(cancel_rx) => None,
             };
             match is_edit {
@@ -997,15 +1193,17 @@ async fn handle_busy_outcome(
     let now = Instant::now();
     if now >= deadline {
         let _ = state.queue.mark_timed_out(studio_id, &state.owner_id);
-        let grace_ms = state.queue.config().retry_grace_ms;
-        let grace_str = if grace_ms >= 1000 {
-            format!("{}s", grace_ms.div_ceil(1000))
+        let grace_str = format_grace_duration(state.queue.config().retry_grace_ms);
+        let detail = if holder.as_ref().is_some_and(|h| h.needs_recovery) {
+            format!(
+                "Roblox Studio '{studio_id}' is still in Play mode after an interrupted or failed stop (queue position {position}/{queue_len}). Your place in line is reserved for {grace_str} — retry once Studio returns to Edit mode or run `studio-queue clear`."
+            )
         } else {
-            format!("{grace_ms}ms")
+            format!(
+                "Roblox Studio '{studio_id}' is busy (queue position {position}/{queue_len}). Your place in line is reserved for {grace_str} — retry this exact call."
+            )
         };
-        return BusyAction::TimedOut(format!(
-            "Roblox Studio '{studio_id}' is busy (queue position {position}/{queue_len}). Your place in line is reserved for {grace_str} — retry this exact call."
-        ));
+        return BusyAction::TimedOut(detail);
     }
     let sleep_ms = (deadline - now).as_millis().min(100) as u64;
     if !sleep_or_cancel(Duration::from_millis(sleep_ms.max(10)), cancel_rx).await {
@@ -1030,7 +1228,9 @@ async fn wait_for_play(
         if *cancel_rx.borrow() {
             return WaitResult::Cancelled;
         }
-        let wait_for_edits = edit_wait_started
+        // Only relax the post-edit settle cooldown after max_edit_wait_ms; active edits
+        // and in-flight runtime ops are ALWAYS enforced in `try_acquire_play`.
+        let wait_for_settle = edit_wait_started
             .map(|t| t.elapsed() < Duration::from_millis(max_edit_wait_ms))
             .unwrap_or(true);
 
@@ -1040,7 +1240,7 @@ async fn wait_for_play(
             state.pid,
             kind,
             tool_name,
-            wait_for_edits,
+            wait_for_settle,
         ) {
             Ok(o) => o,
             Err(e) => return WaitResult::Error(format!("studio-queue lock error: {e}")),
@@ -1050,17 +1250,31 @@ async fn wait_for_play(
             AcquireOutcome::Granted { recent_other_edits } => {
                 return WaitResult::Granted(recent_other_edits);
             }
-            AcquireOutcome::WaitingForEdits { remaining_ms } => {
-                edit_wait_started.get_or_insert_with(Instant::now);
+            AcquireOutcome::WaitingForEdits {
+                remaining_ms,
+                has_active_work,
+            } => {
+                let started = *edit_wait_started.get_or_insert_with(Instant::now);
                 let now = Instant::now();
-                if now >= deadline {
+                let edit_deadline = started + Duration::from_millis(max_edit_wait_ms);
+                let effective_deadline = if has_active_work {
+                    deadline.min(edit_deadline)
+                } else {
+                    deadline
+                };
+                if now >= effective_deadline {
                     let _ = state.queue.mark_timed_out(studio_id, &state.owner_id);
-                    let grace_s = state.queue.config().retry_grace_ms.div_ceil(1000);
+                    let grace_str = format_grace_duration(state.queue.config().retry_grace_ms);
+                    let reason = if has_active_work {
+                        "active edits or operations from another agent are still in progress"
+                    } else {
+                        "settling recent edits from another agent"
+                    };
                     return WaitResult::TimedOut(format!(
-                        "Roblox Studio '{studio_id}' is busy settling edits from another agent. Your place in line is reserved for {grace_s}s — retry this exact call."
+                        "Roblox Studio '{studio_id}' is busy ({reason}). Your place in line is reserved for {grace_str} — retry this exact call."
                     ));
                 }
-                let max_sleep = (deadline - now).as_millis().min(100) as u64;
+                let max_sleep = (effective_deadline - now).as_millis().min(100) as u64;
                 let sleep_ms = remaining_ms.clamp(20, max_sleep.max(20));
                 if !sleep_or_cancel(Duration::from_millis(sleep_ms), cancel_rx).await {
                     return WaitResult::Cancelled;
@@ -1072,6 +1286,7 @@ async fn wait_for_play(
                 queue_len,
                 can_probe_manual_stop,
                 holder_idle_needs_force_stop,
+                holder_needs_recovery,
             } => {
                 match handle_busy_outcome(
                     state,
@@ -1081,6 +1296,7 @@ async fn wait_for_play(
                     queue_len,
                     can_probe_manual_stop,
                     holder_idle_needs_force_stop,
+                    holder_needs_recovery,
                     deadline,
                     cancel_rx,
                 )
@@ -1121,7 +1337,7 @@ async fn wait_for_play_stop(
             AcquireOutcome::Granted { recent_other_edits } => {
                 return WaitResult::Granted(recent_other_edits);
             }
-            AcquireOutcome::WaitingForEdits { remaining_ms } => {
+            AcquireOutcome::WaitingForEdits { remaining_ms, .. } => {
                 let sleep_ms = remaining_ms.clamp(20, 100);
                 if !sleep_or_cancel(Duration::from_millis(sleep_ms), cancel_rx).await {
                     return WaitResult::Cancelled;
@@ -1133,6 +1349,7 @@ async fn wait_for_play_stop(
                 queue_len,
                 can_probe_manual_stop,
                 holder_idle_needs_force_stop,
+                holder_needs_recovery,
             } => {
                 match handle_busy_outcome(
                     state,
@@ -1142,6 +1359,7 @@ async fn wait_for_play_stop(
                     queue_len,
                     can_probe_manual_stop,
                     holder_idle_needs_force_stop,
+                    holder_needs_recovery,
                     deadline,
                     cancel_rx,
                 )
@@ -1161,6 +1379,7 @@ async fn wait_for_begin_edit(
     studio_id: &str,
     tool_name: &str,
     target: &str,
+    scope: EditScope,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> EditWaitResult {
     let wait_ms = state.queue.config().wait_ms;
@@ -1170,12 +1389,13 @@ async fn wait_for_begin_edit(
         if *cancel_rx.borrow() {
             return EditWaitResult::Cancelled;
         }
-        let (outcome, edit_id) = match state.queue.try_begin_edit(
+        let (outcome, edit_id) = match state.queue.try_begin_edit_scoped(
             studio_id,
             &state.owner_id,
             state.pid,
             tool_name,
             target,
+            scope,
         ) {
             Ok(pair) => pair,
             Err(e) => return EditWaitResult::Error(format!("studio-queue lock error: {e}")),
@@ -1185,7 +1405,7 @@ async fn wait_for_begin_edit(
             AcquireOutcome::Granted { .. } => {
                 return EditWaitResult::Granted(edit_id);
             }
-            AcquireOutcome::WaitingForEdits { remaining_ms } => {
+            AcquireOutcome::WaitingForEdits { remaining_ms, .. } => {
                 let sleep_ms = remaining_ms.clamp(20, 100);
                 if !sleep_or_cancel(Duration::from_millis(sleep_ms), cancel_rx).await {
                     return EditWaitResult::Cancelled;
@@ -1197,6 +1417,7 @@ async fn wait_for_begin_edit(
                 queue_len,
                 can_probe_manual_stop,
                 holder_idle_needs_force_stop,
+                holder_needs_recovery,
             } => {
                 match handle_busy_outcome(
                     state,
@@ -1206,6 +1427,7 @@ async fn wait_for_begin_edit(
                     queue_len,
                     can_probe_manual_stop,
                     holder_idle_needs_force_stop,
+                    holder_needs_recovery,
                     deadline,
                     cancel_rx,
                 )
@@ -1220,39 +1442,36 @@ async fn wait_for_begin_edit(
     }
 }
 
-async fn wait_for_pass_through(
+async fn wait_for_begin_runtime_op(
     state: &Arc<ProxyState>,
     studio_id: &str,
     tool_name: &str,
-    is_edit: bool,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> WaitResult {
+) -> OpWaitResult {
     let wait_ms = state.queue.config().wait_ms;
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
 
     loop {
         if *cancel_rx.borrow() {
-            return WaitResult::Cancelled;
+            return OpWaitResult::Cancelled;
         }
-        let outcome = match state.queue.try_pass_through(
-            studio_id,
-            &state.owner_id,
-            state.pid,
-            tool_name,
-            is_edit,
-        ) {
-            Ok(o) => o,
-            Err(e) => return WaitResult::Error(format!("studio-queue lock error: {e}")),
-        };
+        let (outcome, op_id) =
+            match state
+                .queue
+                .try_begin_runtime_op(studio_id, &state.owner_id, state.pid, tool_name)
+            {
+                Ok(pair) => pair,
+                Err(e) => return OpWaitResult::Error(format!("studio-queue lock error: {e}")),
+            };
 
         match outcome {
-            AcquireOutcome::Granted { recent_other_edits } => {
-                return WaitResult::Granted(recent_other_edits);
+            AcquireOutcome::Granted { .. } => {
+                return OpWaitResult::Granted(op_id);
             }
-            AcquireOutcome::WaitingForEdits { remaining_ms } => {
+            AcquireOutcome::WaitingForEdits { remaining_ms, .. } => {
                 let sleep_ms = remaining_ms.clamp(20, 100);
                 if !sleep_or_cancel(Duration::from_millis(sleep_ms), cancel_rx).await {
-                    return WaitResult::Cancelled;
+                    return OpWaitResult::Cancelled;
                 }
             }
             AcquireOutcome::Busy {
@@ -1261,6 +1480,7 @@ async fn wait_for_pass_through(
                 queue_len,
                 can_probe_manual_stop,
                 holder_idle_needs_force_stop,
+                holder_needs_recovery,
             } => {
                 match handle_busy_outcome(
                     state,
@@ -1270,36 +1490,19 @@ async fn wait_for_pass_through(
                     queue_len,
                     can_probe_manual_stop,
                     holder_idle_needs_force_stop,
+                    holder_needs_recovery,
                     deadline,
                     cancel_rx,
                 )
                 .await
                 {
                     BusyAction::Continue => continue,
-                    BusyAction::TimedOut(msg) => return WaitResult::TimedOut(msg),
-                    BusyAction::Cancelled => return WaitResult::Cancelled,
+                    BusyAction::TimedOut(msg) => return OpWaitResult::TimedOut(msg),
+                    BusyAction::Cancelled => return OpWaitResult::Cancelled,
                 }
             }
         }
     }
-}
-
-async fn probe_is_edit_mode(internal: &InternalClient, studio_id: &str) -> bool {
-    let Ok(val) = internal
-        .call_tool_with_timeout(
-            "get_studio_state",
-            Value::Object(studio_arg_obj(studio_id)),
-            Duration::from_secs(10),
-        )
-        .await
-    else {
-        return false;
-    };
-    if val.get("isError").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let text = extract_text(&val);
-    text.contains("Current Studio Mode: Edit") && !text.contains("Current Studio Mode: Play")
 }
 
 async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
@@ -1379,9 +1582,34 @@ fn handle_child_line(state: &Arc<ProxyState>, raw_line: String) {
                 map.remove(&key)
             };
             if let Some(pc) = play_call {
-                if !pc.is_start || is_err {
+                if pc.is_start && is_err {
+                    // Failed to start Play mode: release lock immediately.
                     let _ = state.queue.release_holder(&pc.studio_id, &state.owner_id);
                     state.unmark_held(&pc.studio_id);
+                } else if !pc.is_start && !is_err {
+                    // Stopped Play mode cleanly: release lock immediately.
+                    let _ = state.queue.release_holder(&pc.studio_id, &state.owner_id);
+                    state.unmark_held(&pc.studio_id);
+                } else if !pc.is_start && is_err {
+                    // Stop Play failed! Verify Studio actually returned to Edit mode before
+                    // releasing ownership. Spawned asynchronously so child_reader stays free
+                    // to receive the get_studio_state probe response.
+                    let state_clone = state.clone();
+                    let studio_id = pc.studio_id;
+                    tokio::spawn(async move {
+                        if state_clone.internal.probe_is_edit_mode(&studio_id).await {
+                            let _ = state_clone
+                                .queue
+                                .release_holder(&studio_id, &state_clone.owner_id);
+                            state_clone.unmark_held(&studio_id);
+                        } else {
+                            let _ = state_clone
+                                .queue
+                                .mark_holder_needs_recovery(&studio_id, &state_clone.owner_id);
+                        }
+                        let _ = state_clone.stdout_tx.send(format!("{raw_line}\n"));
+                    });
+                    return;
                 } else {
                     let _ = state.queue.mark_play_active(&pc.studio_id, &state.owner_id);
                     if let Some(notice) = format_recent_edits_notice(&pc.recent_other_edits) {
@@ -1405,6 +1633,15 @@ fn handle_child_line(state: &Arc<ProxyState>, raw_line: String) {
             };
             if let Some(ec) = edit_call {
                 let _ = state.queue.end_edit(&ec.studio_id, &ec.edit_id, !is_err);
+            }
+
+            // Handle RuntimeBlocking op completion
+            let op_call = {
+                let mut map = lock_unpoison(&state.op_calls);
+                map.remove(&key)
+            };
+            if let Some(oc) = op_call {
+                let _ = state.queue.end_runtime_op(&oc.studio_id, &oc.op_id);
             }
         }
     }

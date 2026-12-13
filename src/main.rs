@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use studio_queue::process::is_pid_alive;
 use studio_queue::proxy::run_proxy;
 use studio_queue::queue::{now_ms, QueueConfig, QueueState, StudioQueue};
 
@@ -81,9 +82,21 @@ fn render_states(states: &[QueueState], now: u64) -> String {
             Some(h) => {
                 let held = format_age_ms(now.saturating_sub(h.since_ms));
                 let idle = format_age_ms(now.saturating_sub(h.last_activity_ms));
+                let mut flags = Vec::new();
+                if h.needs_recovery {
+                    flags.push("needs_recovery");
+                }
+                if !is_pid_alive(h.pid) {
+                    flags.push("dead_pid");
+                }
+                let flag_suffix = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(", "))
+                };
                 out.push_str(&format!(
-                    "  Holder: owner={} pid={} kind={:?} held={} idle={}\n",
-                    h.owner_id, h.pid, h.kind, held, idle
+                    "  Holder: owner={} pid={} kind={:?} held={} idle={}{}\n",
+                    h.owner_id, h.pid, h.kind, held, idle, flag_suffix
                 ));
             }
             None => out.push_str("  Holder: none\n"),
@@ -116,9 +129,18 @@ fn render_states(states: &[QueueState], now: u64) -> String {
             out.push_str(&format!("  Active edits ({}):\n", state.active_edits.len()));
             for e in &state.active_edits {
                 out.push_str(&format!(
-                    "    owner={} tool={} target={}\n",
-                    e.owner_id, e.tool, e.target
+                    "    owner={} scope={:?} tool={} target={}\n",
+                    e.owner_id, e.scope, e.tool, e.target
                 ));
+            }
+        }
+        if !state.active_ops.is_empty() {
+            out.push_str(&format!(
+                "  Active runtime ops ({}):\n",
+                state.active_ops.len()
+            ));
+            for o in &state.active_ops {
+                out.push_str(&format!("    owner={} tool={}\n", o.owner_id, o.tool));
             }
         }
         if !state.recent_edits.is_empty() {

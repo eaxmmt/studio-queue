@@ -905,3 +905,569 @@ fn scenario_16_graceful_shutdown_stops_play_and_releases_lock() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn read_shared_violations(shared_state_path: &Path) -> Vec<String> {
+    let raw = match fs::read_to_string(shared_state_path) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    val.get("violations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn warm_up(agent: &mut ProxyAgent, id: i64) {
+    agent.send(json!({"jsonrpc": "2.0", "id": id, "method": "ping", "params": {}}));
+    agent
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warmup ping");
+}
+
+// Scenario 17: Slow active edit never allows Play start past max_edit_wait_ms; returns retryable timeout preserving FIFO slot
+#[test]
+fn scenario_17_slow_edit_never_allows_play_start_past_max_edit_wait() {
+    let dir = temp_dir("slow-edit-block");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+
+    let mut editor = ProxyAgent::spawn(
+        &dir,
+        "agent-editor",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("MOCK_EDIT_DELAY_MS", "900"),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+        ],
+    );
+    let mut tester = ProxyAgent::spawn(
+        &dir,
+        "agent-tester",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+            ("STUDIO_QUEUE_MAX_EDIT_WAIT_MS", "220"),
+            ("STUDIO_QUEUE_WAIT_MS", "5000"),
+            ("STUDIO_QUEUE_RETRY_GRACE_MS", "15000"),
+        ],
+    );
+    warm_up(&mut editor, 100);
+    warm_up(&mut tester, 101);
+
+    editor.call_tool_async(
+        1,
+        "multi_edit",
+        json!({"file_path": "game.ServerScriptService.Main", "edits": [], "datamodel_type": "Edit", "studio_id": "s1"}),
+    );
+    thread::sleep(Duration::from_millis(80));
+
+    // Tester tries to start Play while slow edit is still running past max_edit_wait_ms
+    let r_timeout = tester.call_tool(
+        2,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(
+        response_is_error(&r_timeout),
+        "Play must NOT start while another agent is still actively editing: {r_timeout}"
+    );
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    let state = q.inspect("s1").unwrap();
+    assert!(
+        state.holder.is_none(),
+        "queue holder must remain None after edit-wait timeout"
+    );
+    assert!(
+        state
+            .waiters
+            .iter()
+            .any(|w| w.owner_id == "agent-tester" && w.timed_out_at_ms.is_some()),
+        "timed-out tester must keep retry-grace waiter slot"
+    );
+
+    // Wait for editor to finish, then retry -> succeeds cleanly
+    let r_edit = editor
+        .recv_timeout(Duration::from_secs(5))
+        .expect("editor finishes");
+    assert!(!response_is_error(&r_edit));
+
+    let r_play = tester.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_play));
+    let _ = tester.call_tool(
+        4,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 18: Failed manual stop retains ownership until verified recovery confirms Edit mode
+#[test]
+fn scenario_18_failed_manual_stop_retains_lock_until_verified_recovery() {
+    let dir = temp_dir("failed-manual-stop");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+    let fail_stop_flag = dir.join("fail_stop.flag");
+    let fail_stop_str = fail_stop_flag.to_string_lossy().to_string();
+
+    let env = [
+        ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+        ("MOCK_FAIL_PLAY_STOP_FILE", fail_stop_str.as_str()),
+        ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+    ];
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &env);
+    let mut b_short = ProxyAgent::spawn(
+        &dir,
+        "agent-B-short",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("MOCK_FAIL_PLAY_STOP_FILE", fail_stop_str.as_str()),
+            ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+            ("STUDIO_QUEUE_WAIT_MS", "350"),
+        ],
+    );
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &env);
+
+    let r_a = a.call_tool(
+        1,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_a));
+
+    // Cause stop to fail while Studio stays in Play mode
+    fs::write(&fail_stop_flag, "1").unwrap();
+    let r_stop_fail = a.call_tool(
+        2,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+    assert!(response_is_error(&r_stop_fail));
+
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    let holder = q
+        .inspect("s1")
+        .unwrap()
+        .holder
+        .expect("holder MUST remain set when stop fails and Studio is still in Play");
+    assert_eq!(holder.owner_id, "agent-A");
+    assert!(holder.needs_recovery);
+
+    // Another agent cannot acquire while stop keeps failing
+    let r_b_fail = b_short.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(
+        response_is_error(&r_b_fail),
+        "agent B must not acquire while Studio failed to stop"
+    );
+
+    // Clear the stop fault -> agent B recovers Studio (stops A's Play), clears holder, and starts cleanly
+    fs::remove_file(&fail_stop_flag).unwrap();
+    let r_b_ok = b.call_tool(
+        4,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_b_ok));
+    let _ = b.call_tool(
+        5,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 19: Failed playtest cleanup stop reports error and retains lock until verified recovery
+#[test]
+fn scenario_19_failed_playtest_stop_reports_error_and_retains_lock() {
+    let dir = temp_dir("failed-playtest-stop");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+    let fail_stop_flag = dir.join("fail_stop.flag");
+    let fail_stop_str = fail_stop_flag.to_string_lossy().to_string();
+    fs::write(&fail_stop_flag, "1").unwrap();
+
+    let env = [
+        ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+        ("MOCK_FAIL_PLAY_STOP_FILE", fail_stop_str.as_str()),
+        ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+    ];
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &env);
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &env);
+
+    let r_a = a.call_tool(
+        1,
+        "playtest",
+        json!({
+            "studio_id": "s1",
+            "wait_seconds": 0.0,
+            "include_console": false
+        }),
+    );
+    assert!(
+        response_is_error(&r_a),
+        "playtest must return isError=true when Play fails to stop: {r_a}"
+    );
+    let txt = response_text(&r_a);
+    assert!(
+        txt.contains("completed with errors") && txt.contains("failed to stop Play mode"),
+        "expected error summary for failed stop, got: {txt}"
+    );
+
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    let holder = q
+        .inspect("s1")
+        .unwrap()
+        .holder
+        .expect("holder must remain marked for recovery when playtest stop fails");
+    assert!(holder.needs_recovery);
+
+    // Fix stop fault -> agent B's playtest recovers Studio and succeeds cleanly
+    fs::remove_file(&fail_stop_flag).unwrap();
+    let r_b = b.call_tool(
+        2,
+        "playtest",
+        json!({
+            "studio_id": "s1",
+            "wait_seconds": 0.0,
+            "include_console": false
+        }),
+    );
+    assert!(!response_is_error(&r_b));
+    assert!(q.inspect("s1").unwrap().holder.is_none());
+
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 20: Dead holder that crashed mid-Play is stopped via verified recovery before next agent acquires
+#[test]
+fn scenario_20_dead_holder_in_shared_play_mode_is_stopped_before_next_agent() {
+    let dir = temp_dir("dead-shared-play");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+    let env = [
+        ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+        ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+    ];
+
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &env);
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &env);
+
+    let r_a = a.call_tool(
+        1,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_a));
+
+    // Hard-kill A while shared Studio is STILL in Play mode
+    a.kill();
+
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    let holder = q
+        .inspect("s1")
+        .unwrap()
+        .holder
+        .expect("dead holder must not be silently dropped before Studio is verified stopped");
+    assert!(holder.needs_recovery);
+
+    // B must probe/stop shared Studio first, then start its own Play cleanly (zero violations!)
+    let r_b = b.call_tool(
+        2,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_b));
+    let _ = b.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 21: Conflicting edits serialize while edits to distinct scripts run concurrently
+#[test]
+fn scenario_21_conflicting_edits_serialize_and_distinct_scripts_run_in_parallel() {
+    let dir = temp_dir("concurrent-edits");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+    let env = [
+        ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+        ("MOCK_EDIT_DELAY_MS", "300"),
+    ];
+
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &env);
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &env);
+    let mut c = ProxyAgent::spawn(&dir, "agent-C", &env);
+    warm_up(&mut a, 100);
+    warm_up(&mut b, 101);
+    warm_up(&mut c, 102);
+
+    let t0 = Instant::now();
+    a.call_tool_async(
+        1,
+        "multi_edit",
+        json!({"file_path": "game.ServerScriptService.Combat", "edits": [], "datamodel_type": "Edit", "studio_id": "s1"}),
+    );
+    thread::sleep(Duration::from_millis(50));
+
+    // B targets the SAME script via different path syntax -> must serialize behind A
+    b.call_tool_async(
+        2,
+        "multi_edit",
+        json!({"file_path": "ServerScriptService/Combat", "edits": [], "datamodel_type": "Edit", "studio_id": "s1"}),
+    );
+    // C targets a DIFFERENT script -> runs in parallel with A
+    c.call_tool_async(
+        3,
+        "multi_edit",
+        json!({"file_path": "ServerScriptService.Shop", "edits": [], "datamodel_type": "Edit", "studio_id": "s1"}),
+    );
+
+    let r_a = a.recv_timeout(Duration::from_secs(5)).expect("A finishes");
+    let r_c = c.recv_timeout(Duration::from_secs(5)).expect("C finishes");
+    let c_elapsed = t0.elapsed();
+    let r_b = b.recv_timeout(Duration::from_secs(5)).expect("B finishes");
+    let b_elapsed = t0.elapsed();
+
+    assert!(!response_is_error(&r_a));
+    assert!(!response_is_error(&r_b));
+    assert!(!response_is_error(&r_c));
+    assert!(
+        b_elapsed >= Duration::from_millis(520),
+        "conflicting edit B should have serialized after A, elapsed={b_elapsed:?}"
+    );
+    assert!(
+        c_elapsed < b_elapsed,
+        "distinct script edit C ({c_elapsed:?}) should finish before serialized conflicting edit B ({b_elapsed:?})"
+    );
+
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 22: In-flight runtime operation reserves Studio against Play mode transitions
+#[test]
+fn scenario_22_in_flight_runtime_op_blocks_play_start() {
+    let dir = temp_dir("runtime-op-reservation");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+
+    let mut a = ProxyAgent::spawn(
+        &dir,
+        "agent-A",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("MOCK_RUNTIME_OP_DELAY_MS", "400"),
+        ],
+    );
+    let mut b = ProxyAgent::spawn(
+        &dir,
+        "agent-B",
+        &[("MOCK_SHARED_STATE_FILE", shared_str.as_str())],
+    );
+    warm_up(&mut a, 100);
+    warm_up(&mut b, 101);
+
+    a.call_tool_async(
+        1,
+        "screen_capture",
+        json!({"capture_id": "shot1", "studio_id": "s1"}),
+    );
+    thread::sleep(Duration::from_millis(80));
+
+    let t0 = Instant::now();
+    let r_b = b.call_tool(
+        2,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    let waited = t0.elapsed();
+    let r_a = a.recv_timeout(Duration::from_secs(5)).expect("A finishes");
+
+    assert!(!response_is_error(&r_a));
+    assert!(!response_is_error(&r_b));
+    assert!(
+        waited >= Duration::from_millis(240),
+        "Play start should wait for in-flight runtime op, waited={waited:?}"
+    );
+
+    let _ = b.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 23: Manual stop detection works with JSON/varied get_studio_state formats
+#[test]
+fn scenario_23_flexible_studio_state_format_manual_stop_detection() {
+    let dir = temp_dir("json-studio-state");
+    let state_file = dir.join("studio_state.txt");
+    fs::write(
+        &state_file,
+        r#"{"current_studio_mode": "Play", "available_datamodels": ["Client", "Server"]}"#,
+    )
+    .unwrap();
+    let state_file_str = state_file.to_string_lossy().to_string();
+
+    let env = [
+        ("MOCK_STATE_FILE", state_file_str.as_str()),
+        ("STUDIO_QUEUE_IDLE_HOLD_MS", "60000"),
+        ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "150"),
+    ];
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &env);
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &env);
+
+    let r_a = a.call_tool(
+        1,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&r_a));
+
+    b.call_tool_async(
+        2,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    thread::sleep(Duration::from_millis(200));
+
+    // Switch to JSON Edit mode
+    fs::write(
+        &state_file,
+        r#"{"current_studio_mode": "Edit", "available_datamodels": ["Edit"]}"#,
+    )
+    .unwrap();
+
+    let r_b = b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B should detect JSON Edit mode and acquire");
+    assert!(!response_is_error(&r_b));
+
+    let _ = b.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Scenario 24: Watchdog heartbeats keep long-running edits active past the stale threshold
+#[test]
+fn scenario_24_long_running_edit_heartbeat_survives_past_stale_window() {
+    let dir = temp_dir("edit-heartbeat-it");
+    let shared = dir.join("shared_studio.json");
+    let shared_str = shared.to_string_lossy().to_string();
+
+    let mut editor = ProxyAgent::spawn(
+        &dir,
+        "agent-editor",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("MOCK_EDIT_DELAY_MS", "650"),
+            ("STUDIO_QUEUE_MAX_HOLD_MS", "300"),
+            ("STUDIO_QUEUE_IDLE_HOLD_MS", "200"),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+        ],
+    );
+    let mut tester = ProxyAgent::spawn(
+        &dir,
+        "agent-tester",
+        &[
+            ("MOCK_SHARED_STATE_FILE", shared_str.as_str()),
+            ("STUDIO_QUEUE_MAX_HOLD_MS", "300"),
+            ("STUDIO_QUEUE_IDLE_HOLD_MS", "200"),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+            ("STUDIO_QUEUE_MAX_EDIT_WAIT_MS", "2000"),
+        ],
+    );
+    warm_up(&mut editor, 100);
+    warm_up(&mut tester, 101);
+
+    editor.call_tool_async(
+        1,
+        "multi_edit",
+        json!({"file_path": "Server/Heavy.luau", "edits": [], "datamodel_type": "Edit", "studio_id": "s1"}),
+    );
+    // Sleep past the 300ms stale threshold while the 650ms edit is still in flight
+    thread::sleep(Duration::from_millis(380));
+
+    let mut cfg = QueueConfig::with_state_dir(dir.clone());
+    cfg.max_hold_ms = 300;
+    let q = StudioQueue::new(cfg);
+    assert_eq!(
+        q.inspect("s1").unwrap().active_edits.len(),
+        1,
+        "watchdog heartbeat must keep live long-running edit from expiring"
+    );
+
+    let r_play = tester.call_tool(
+        2,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    let r_edit = editor
+        .recv_timeout(Duration::from_secs(5))
+        .expect("editor finishes");
+    assert!(!response_is_error(&r_edit));
+    assert!(!response_is_error(&r_play));
+
+    let _ = tester.call_tool(
+        3,
+        "start_stop_play",
+        json!({"is_start": false, "studio_id": "s1"}),
+    );
+    let violations = read_shared_violations(&shared);
+    assert!(
+        violations.is_empty(),
+        "expected zero shared-studio violations, got: {violations:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
