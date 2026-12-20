@@ -35,4 +35,4 @@ studio-queue doctor                                  # Check Roblox MCP setup & 
 ```
 ---
 
-`studio-queue` is built to power **Roade**, an agentic development environment for building Roblox games with AI.
+`studio-queue` is built to power Lemonade, an agentic development environment for building  games with AI.
