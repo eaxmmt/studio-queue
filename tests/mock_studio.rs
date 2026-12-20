@@ -117,7 +117,7 @@ fn format_studio_state(in_play: bool, format: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if !args.iter().any(|a| a == "--serve") {
+    if std::env::var_os("MOCK_SERVE").is_none() && !args.iter().any(|a| a == "--serve") {
         return;
     }
 

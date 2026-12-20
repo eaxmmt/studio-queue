@@ -33,6 +33,11 @@ studio-queue watch [--studio <id>] [--interval <ms>] # Live-updating terminal qu
 studio-queue clear [--studio <id>]                   # Force-clear active holder lock(s)
 studio-queue doctor                                  # Check Roblox MCP setup & live handshake
 ```
+
+### Windows discovery
+
+On Windows, both `proxy` and `doctor` prefer `Roblox/mcp.bat` under `LOCALAPPDATA` when present, and otherwise fall back to the most recently modified `Versions/*/StudioMCP.exe`.
+
 ---
 
 `studio-queue` is built to power Lemonade, an agentic development environment for building  games with AI.

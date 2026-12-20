@@ -385,6 +385,29 @@ impl ProxyOptions {
     }
 }
 
+#[cfg(windows)]
+pub fn windows_mcp_path() -> PathBuf {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Roblox");
+    let bat = root.join("mcp.bat");
+    if bat.is_file() {
+        return bat;
+    }
+    std::fs::read_dir(root.join("Versions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path().join("StudioMCP.exe");
+            let meta = path.metadata().ok()?;
+            meta.is_file().then_some((meta.modified().ok()?, path))
+        })
+        .max()
+        .map_or(bat, |(_, path)| path)
+}
+
 fn build_child_command(options: &ProxyOptions) -> Command {
     if let Some(cmd_path) = &options.child_cmd {
         let mut cmd = Command::new(cmd_path);
@@ -395,18 +418,16 @@ fn build_child_command(options: &ProxyOptions) -> Command {
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd.exe");
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let roblox_dir = PathBuf::from(local).join("Roblox");
-            if roblox_dir.is_dir() {
-                cmd.current_dir(&roblox_dir);
-                cmd.args(["/c", r".\mcp.bat"]);
-            } else {
-                cmd.args(["/c", "mcp.bat"]);
-            }
+        let path = windows_mcp_path();
+        let mut cmd = if path.extension().is_some_and(|ext| ext == "bat") {
+            let mut shell = Command::new("cmd.exe");
+            shell
+                .current_dir(path.parent().unwrap())
+                .args(["/d", "/c", r".\mcp.bat"]);
+            shell
         } else {
-            cmd.args(["/c", "mcp.bat"]);
-        }
+            Command::new(path)
+        };
         configure_child(&mut cmd);
         cmd
     }

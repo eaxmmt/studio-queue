@@ -1,5 +1,4 @@
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -350,21 +349,20 @@ fn run_doctor() -> ExitCode {
     } else {
         #[cfg(windows)]
         {
-            let mcp_bat = std::env::var("LOCALAPPDATA")
-                .map(|l| PathBuf::from(l).join("Roblox").join("mcp.bat"))
-                .unwrap_or_else(|_| PathBuf::from("mcp.bat"));
-            if mcp_bat.exists() {
-                println!("  OK (found {})", mcp_bat.display());
+            let mcp_path = studio_queue::proxy::windows_mcp_path();
+            if mcp_path.is_file() {
+                println!("  OK (found {})", mcp_path.display());
             } else {
                 eprintln!(
                     "  WARN: {} not found — is Roblox Studio installed?",
-                    mcp_bat.display()
+                    mcp_path.display()
                 );
             }
         }
         #[cfg(target_os = "macos")]
         {
-            let bin = PathBuf::from("/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP");
+            let bin =
+                std::path::PathBuf::from("/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP");
             if bin.exists() {
                 println!("  OK (found {})", bin.display());
             } else {
@@ -471,7 +469,7 @@ fn run_doctor() -> ExitCode {
         );
         let _ = stdin.flush();
 
-        match recv_response_by_id(&rx, 2, Duration::from_secs(10)) {
+        match recv_response_by_id(&rx, 2, Duration::from_secs(30)) {
             Some(msg) => {
                 let tools = msg["result"]["tools"].as_array();
                 let count = tools.map(|t| t.len()).unwrap_or(0);

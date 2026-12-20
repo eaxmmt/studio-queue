@@ -1471,3 +1471,36 @@ fn scenario_24_long_running_edit_heartbeat_survives_past_stale_window() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn doctor_discovers_newest_studio_without_batch_file() {
+    let dir = temp_dir("doctor");
+    let versions = dir.join("Roblox/Versions");
+    for version in ["old", "new"] {
+        let folder = versions.join(version);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("StudioMCP.exe");
+        if version == "old" {
+            fs::File::create(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        } else {
+            fs::copy(find_mock_studio_bin(), path).unwrap();
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_studio-queue"))
+        .arg("doctor")
+        .env("LOCALAPPDATA", &dir)
+        .env("MOCK_SERVE", "1")
+        .env_remove("STUDIO_QUEUE_CHILD_CMD")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r"new\StudioMCP.exe") && output.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
