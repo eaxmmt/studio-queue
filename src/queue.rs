@@ -1246,8 +1246,11 @@ fn upsert_waiter(
     if let Some(existing) = state
         .waiters
         .iter_mut()
-        .find(|w| w.owner_id == owner_id && w.pid == pid)
+        // A replacement proxy can reclaim a dormant retry slot, never a live wait.
+        .filter(|w| w.owner_id == owner_id && (w.pid == pid || w.timed_out_at_ms.is_some()))
+        .min_by_key(|w| (w.pid != pid, w.seq))
     {
+        existing.pid = pid;
         existing.heartbeat_ms = now;
         existing.timed_out_at_ms = None;
         existing.tool = tool.to_string();
