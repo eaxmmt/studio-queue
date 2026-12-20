@@ -21,7 +21,7 @@ const NON_BLOCKING_TOOLS: &[&str] = &[
     "edit_skill",
     "get_best_practices",
     "search_asset",
-    "open_cloud_invoke",
+    "skill",
     "http_get",
     "submit_feedback",
     "store_image",
@@ -36,6 +36,7 @@ const NON_BLOCKING_TOOLS: &[&str] = &[
 ];
 
 const EDIT_TOOLS: &[&str] = &[
+    "open_cloud_invoke",
     "multi_edit",
     "insert_asset",
     "save_place",
@@ -52,7 +53,21 @@ const EDIT_TOOLS: &[&str] = &[
     "segment_mesh",
 ];
 
+pub(crate) fn observer_read(name: &str, args: Option<&Value>) -> bool {
+    match name {
+        "get_console_output" | "search_game_tree" | "inspect_instance" => true,
+        "screen_capture" => args.is_none_or(|args| {
+            args.as_object()
+                .is_some_and(|map| map.keys().all(|k| k == "studio_id"))
+        }),
+        _ => false,
+    }
+}
+
 pub fn classify_tool(name: &str, args: Option<&Value>) -> ToolClass {
+    if name == "subagent" {
+        return ToolClass::PlayStart;
+    }
     if name == "playtest" {
         return ToolClass::Playtest;
     }

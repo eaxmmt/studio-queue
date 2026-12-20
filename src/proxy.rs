@@ -164,6 +164,7 @@ impl InternalClient {
 struct PendingPlayCall {
     studio_id: String,
     is_start: bool,
+    subagent: bool,
     recent_other_edits: Vec<EditRecord>,
 }
 
@@ -760,6 +761,21 @@ fn handle_client_line(state: &Arc<ProxyState>, raw_line: String) {
             if let Some(oc) = cancelled_op {
                 let _ = state.queue.end_runtime_op(&oc.studio_id, &oc.op_id);
             }
+            let cancelled_subagent = {
+                let mut calls = lock_unpoison(&state.play_calls);
+                if calls.get(&key).is_some_and(|call| call.subagent) {
+                    calls.remove(&key)
+                } else {
+                    None
+                }
+            };
+            if let Some(call) = cancelled_subagent {
+                state.unmark_playtest_active(&call.studio_id);
+                let _ = state
+                    .queue
+                    .mark_holder_needs_recovery(&call.studio_id, &state.owner_id);
+                state.unmark_held(&call.studio_id);
+            }
             if forwarded {
                 let _ = state.child_tx.send(format!("{raw_line}\n"));
             }
@@ -789,7 +805,10 @@ fn handle_client_line(state: &Arc<ProxyState>, raw_line: String) {
         let args = params.and_then(|p| p.get("arguments")).cloned();
         let class = classify_tool(&tool_name, args.as_ref());
 
-        if class == ToolClass::NonBlocking {
+        if class == ToolClass::NonBlocking
+            || (std::env::var("STUDIO_QUEUE_OBSERVER").as_deref() == Ok("1")
+                && crate::tools::observer_read(&tool_name, args.as_ref()))
+        {
             let _ = state.child_tx.send(format!("{raw_line}\n"));
             return;
         }
@@ -856,6 +875,7 @@ async fn handle_tool_call(
                             PendingPlayCall {
                                 studio_id,
                                 is_start: false,
+                                subagent: false,
                                 recent_other_edits: Vec::new(),
                             },
                         );
@@ -879,11 +899,16 @@ async fn handle_tool_call(
             }
         }
         ToolClass::PlayStart => {
+            let subagent = tool_name == "subagent";
             let scope = state.enter_wait(&studio_id);
             match wait_for_play(
                 &state,
                 &studio_id,
-                HoldKind::ManualPlay,
+                if subagent {
+                    HoldKind::Playtest
+                } else {
+                    HoldKind::ManualPlay
+                },
                 &tool_name,
                 &mut cancel_rx,
             )
@@ -897,6 +922,9 @@ async fn handle_tool_call(
                         return;
                     }
                     state.mark_held(&studio_id);
+                    if subagent {
+                        state.mark_playtest_active(&studio_id);
+                    }
                     {
                         let mut map = lock_unpoison(&state.play_calls);
                         map.insert(
@@ -904,6 +932,7 @@ async fn handle_tool_call(
                             PendingPlayCall {
                                 studio_id,
                                 is_start: true,
+                                subagent,
                                 recent_other_edits,
                             },
                         );
@@ -1611,6 +1640,24 @@ fn handle_child_line(state: &Arc<ProxyState>, raw_line: String) {
                 map.remove(&key)
             };
             if let Some(pc) = play_call {
+                if pc.subagent {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let studio = pc.studio_id;
+                        let stopped = state.internal.probe_is_edit_mode(&studio).await;
+                        state.unmark_playtest_active(&studio);
+                        if stopped {
+                            let _ = state.queue.release_holder(&studio, &state.owner_id);
+                        } else {
+                            let _ = state
+                                .queue
+                                .mark_holder_needs_recovery(&studio, &state.owner_id);
+                        }
+                        state.unmark_held(&studio);
+                        let _ = state.stdout_tx.send(format!("{raw_line}\n"));
+                    });
+                    return;
+                }
                 if pc.is_start && is_err {
                     // Failed to start Play mode: release lock immediately.
                     let _ = state.queue.release_holder(&pc.studio_id, &state.owner_id);

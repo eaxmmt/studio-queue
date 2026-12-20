@@ -1368,7 +1368,9 @@ fn build_busy(
             }
             let startup_settled =
                 holder.play_active || now.saturating_sub(holder.since_ms) >= PLAY_STARTUP_GRACE_MS;
-            if startup_settled
+            // A subagent can be between Play sessions while it still owns the lease.
+            if holder.kind == HoldKind::ManualPlay
+                && startup_settled
                 && idle_ms >= config.probe_interval_ms
                 && holder
                     .last_probe_ms

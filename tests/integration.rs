@@ -1554,3 +1554,82 @@ fn same_owner_restart_and_forced_recovery_preserve_successor() {
     );
     new.close_stdin_and_wait();
 }
+
+#[test]
+fn observer_reads_during_play_but_mutations_wait() {
+    let dir = temp_dir("observer");
+    let mut a = ProxyAgent::spawn(&dir, "thread:one", &[]);
+    let mut b = ProxyAgent::spawn(&dir, "thread:two", &[("STUDIO_QUEUE_OBSERVER", "1")]);
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    assert!(!response_is_error(&a.call_tool(
+        1,
+        "start_stop_play",
+        json!({"studio_id":"s","is_start":true})
+    )));
+    for (i, name) in [
+        "skill",
+        "get_console_output",
+        "search_game_tree",
+        "inspect_instance",
+        "screen_capture",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!response_is_error(&b.call_tool(
+            i as i64 + 2,
+            name,
+            json!({"studio_id":"s"})
+        )));
+    }
+    let state = q.inspect("s").unwrap();
+    assert!(state.waiters.is_empty() && state.active_ops.is_empty());
+    for (i, (name, args)) in [
+        ("screen_capture", json!({"studio_id":"s","camera":true})),
+        ("screen_capture", json!({"studio_id":"s","video":true})),
+        ("open_cloud_invoke", json!({"studio_id":"s"})),
+        ("subagent", json!({"studio_id":"s"})),
+        ("start_stop_play", json!({"studio_id":"s","is_start":false})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 10 + i as i64;
+        b.call_tool_async(id, name, args);
+        assert!(
+            b.recv_timeout(Duration::from_millis(150)).is_none(),
+            "{name}"
+        );
+        b.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}),
+        );
+    }
+    a.close_stdin_and_wait();
+    assert!(!response_is_error(&b.call_tool(
+        20,
+        "subagent",
+        json!({"studio_id":"s"})
+    )));
+    assert!(q.inspect("s").unwrap().holder.is_none());
+}
+
+#[test]
+fn subagent_holds_play_until_edit_is_verified() {
+    let dir = temp_dir("subagent");
+    let mut agent = ProxyAgent::spawn(&dir, "agent", &[("MOCK_RUNTIME_OP_DELAY_MS", "700")]);
+    let queue = StudioQueue::new(QueueConfig::with_state_dir(dir));
+    agent.call_tool_async(1, "subagent", json!({"studio_id":"s"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(h) = queue.inspect("s").unwrap().holder {
+            assert_eq!(h.kind, studio_queue::HoldKind::Playtest);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!response_is_error(
+        &agent.recv_timeout(Duration::from_secs(5)).unwrap()
+    ));
+    assert!(queue.inspect("s").unwrap().holder.is_none());
+}

@@ -327,6 +327,10 @@ fn main() {
                             })
                         }
                     }
+                    "subagent" => {
+                        thread::sleep(Duration::from_millis(runtime_op_delay_ms));
+                        json!({"content":[],"isError":false})
+                    }
                     "screen_capture" => {
                         if let Some(shared) = shared_state_file.as_ref() {
                             with_shared_state(shared, |s| {
