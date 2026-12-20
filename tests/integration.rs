@@ -1504,3 +1504,53 @@ fn doctor_discovers_newest_studio_without_batch_file() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn same_owner_restart_and_forced_recovery_preserve_successor() {
+    let dir = temp_dir("restart");
+    let log = dir.join("old.log");
+    let mut old = ProxyAgent::spawn(&dir, "thread", &[("MOCK_LOG_FILE", log.to_str().unwrap())]);
+    let mut new = ProxyAgent::spawn(&dir, "thread", &[]);
+    let queue = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    old.call_tool_async(1, "playtest", json!({"studio_id":"s","wait_seconds":2}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let holder = loop {
+        if let Some(h) = queue.inspect("s").unwrap().holder.filter(|h| h.play_active) {
+            break h;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!queue
+        .request_recovery_if_matches("s", "other", holder.since_ms)
+        .unwrap());
+    assert!(!queue
+        .request_recovery_if_matches("s", "thread", holder.since_ms + 1)
+        .unwrap());
+    new.call_tool_async(
+        2,
+        "start_stop_play",
+        json!({"studio_id":"s","is_start":true}),
+    );
+    assert!(new.recv_timeout(Duration::from_millis(200)).is_none());
+    assert!(queue
+        .request_recovery_if_matches("s", "thread", holder.since_ms)
+        .unwrap());
+    assert!(!response_is_error(
+        &new.recv_timeout(Duration::from_secs(5)).unwrap()
+    ));
+    let result = old.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(response_is_error(&result) && response_text(&result).contains("lost"));
+    old.close_stdin_and_wait();
+    let successor = queue.inspect("s").unwrap().holder.unwrap();
+    assert_eq!(successor.pid, new.child.id());
+    assert!(!successor.needs_recovery);
+    assert_eq!(
+        fs::read_to_string(log)
+            .unwrap()
+            .matches("|start_stop_play|")
+            .count(),
+        1
+    );
+    new.close_stdin_and_wait();
+}

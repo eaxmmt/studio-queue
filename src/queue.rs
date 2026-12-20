@@ -446,12 +446,15 @@ impl StudioQueue {
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
                 if holder.owner_id == owner_id
+                    && holder.pid == pid
                     && holder.kind != HoldKind::Playtest
                     && !holder.needs_recovery
                 {
                     holder.last_activity_ms = now;
                     holder.kind = kind;
-                    state.waiters.retain(|w| w.owner_id != owner_id);
+                    state
+                        .waiters
+                        .retain(|w| w.owner_id != owner_id || w.pid != pid);
                     return AcquireOutcome::Granted {
                         recent_other_edits: collect_recent_other_edits(state, owner_id, now),
                     };
@@ -462,9 +465,14 @@ impl StudioQueue {
             let min_active_seq = min_active_waiter_seq(state);
 
             if state.holder.is_none() && min_active_seq == Some(my_seq) {
-                let has_active_other_edit =
-                    state.active_edits.iter().any(|e| e.owner_id != owner_id);
-                let has_active_other_op = state.active_ops.iter().any(|o| o.owner_id != owner_id);
+                let has_active_other_edit = state
+                    .active_edits
+                    .iter()
+                    .any(|e| e.owner_id != owner_id || e.pid != pid);
+                let has_active_other_op = state
+                    .active_ops
+                    .iter()
+                    .any(|o| o.owner_id != owner_id || o.pid != pid);
                 if has_active_other_edit || has_active_other_op {
                     return AcquireOutcome::WaitingForEdits {
                         remaining_ms: config.edit_settle_ms.clamp(50, 100),
@@ -481,7 +489,9 @@ impl StudioQueue {
                         };
                     }
                 }
-                state.waiters.retain(|w| w.owner_id != owner_id);
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
                 state.holder = Some(Holder {
                     owner_id: owner_id.to_string(),
                     pid,
@@ -513,9 +523,11 @@ impl StudioQueue {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id && !holder.needs_recovery {
+                if holder.owner_id == owner_id && holder.pid == pid && !holder.needs_recovery {
                     holder.last_activity_ms = now;
-                    state.waiters.retain(|w| w.owner_id != owner_id);
+                    state
+                        .waiters
+                        .retain(|w| w.owner_id != owner_id || w.pid != pid);
                     return AcquireOutcome::Granted {
                         recent_other_edits: Vec::new(),
                     };
@@ -523,7 +535,9 @@ impl StudioQueue {
             }
 
             if state.holder.is_none() && is_edit {
-                state.waiters.retain(|w| w.owner_id != owner_id);
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
                 return AcquireOutcome::Granted {
                     recent_other_edits: Vec::new(),
                 };
@@ -533,7 +547,9 @@ impl StudioQueue {
             let min_active_seq = min_active_waiter_seq(state);
 
             if state.holder.is_none() && min_active_seq == Some(my_seq) {
-                state.waiters.retain(|w| w.owner_id != owner_id);
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
                 return AcquireOutcome::Granted {
                     recent_other_edits: Vec::new(),
                 };
@@ -556,10 +572,16 @@ impl StudioQueue {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id && !holder.needs_recovery {
+                if holder.owner_id == owner_id && holder.pid == pid && !holder.needs_recovery {
                     holder.last_activity_ms = now;
-                    state.waiters.retain(|w| w.owner_id != owner_id);
-                    let id = format!("{}-op-{}", owner_id, OP_SEQ.fetch_add(1, Ordering::Relaxed));
+                    state
+                        .waiters
+                        .retain(|w| w.owner_id != owner_id || w.pid != pid);
+                    let id = format!(
+                        "{}-{pid}-op-{}",
+                        owner_id,
+                        OP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    );
                     state.active_ops.push(ActiveOp {
                         id: id.clone(),
                         owner_id: owner_id.to_string(),
@@ -581,8 +603,14 @@ impl StudioQueue {
             let min_active_seq = min_active_waiter_seq(state);
 
             if state.holder.is_none() && min_active_seq == Some(my_seq) {
-                state.waiters.retain(|w| w.owner_id != owner_id);
-                let id = format!("{}-op-{}", owner_id, OP_SEQ.fetch_add(1, Ordering::Relaxed));
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
+                let id = format!(
+                    "{}-{pid}-op-{}",
+                    owner_id,
+                    OP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
                 state.active_ops.push(ActiveOp {
                     id: id.clone(),
                     owner_id: owner_id.to_string(),
@@ -645,7 +673,11 @@ impl StudioQueue {
         self.with_locked_state(studio_id, |state, now| {
             let blocked_by_holder = match state.holder.as_mut() {
                 None => false,
-                Some(holder) if holder.owner_id == owner_id && !holder.needs_recovery => {
+                Some(holder)
+                    if holder.owner_id == owner_id
+                        && holder.pid == pid
+                        && !holder.needs_recovery =>
+                {
                     holder.last_activity_ms = now;
                     false
                 }
@@ -660,12 +692,12 @@ impl StudioQueue {
             let existing_seq = state
                 .waiters
                 .iter()
-                .find(|w| w.owner_id == owner_id)
+                .find(|w| w.owner_id == owner_id && w.pid == pid)
                 .map(|w| w.seq);
             let my_effective_seq = existing_seq.unwrap_or(u64::MAX);
 
             let blocked_by_earlier_waiter = state.waiters.iter().any(|w| {
-                if w.owner_id == owner_id || w.timed_out_at_ms.is_some() {
+                if w.owner_id == owner_id && w.pid == pid || w.timed_out_at_ms.is_some() {
                     return false;
                 }
                 if w.seq >= my_effective_seq {
@@ -683,8 +715,14 @@ impl StudioQueue {
             });
 
             if !blocked_by_holder && !has_conflicting_active_edit && !blocked_by_earlier_waiter {
-                state.waiters.retain(|w| w.owner_id != owner_id);
-                let id = format!("{}-{}", owner_id, EDIT_SEQ.fetch_add(1, Ordering::Relaxed));
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
+                let id = format!(
+                    "{}-{pid}-{}",
+                    owner_id,
+                    EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
                 state.active_edits.push(ActiveEdit {
                     id: id.clone(),
                     owner_id: owner_id.to_string(),
@@ -723,9 +761,14 @@ impl StudioQueue {
     ) -> io::Result<AcquireOutcome> {
         let config = self.config.clone();
         self.with_locked_state(studio_id, |state, now| {
-            let can_stop = state.holder.as_ref().is_none_or(|h| h.owner_id == owner_id);
+            let can_stop = state
+                .holder
+                .as_ref()
+                .is_none_or(|h| h.owner_id == owner_id && h.pid == pid && !h.needs_recovery);
             if can_stop {
-                state.waiters.retain(|w| w.owner_id != owner_id);
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != pid);
                 return AcquireOutcome::Granted {
                     recent_other_edits: Vec::new(),
                 };
@@ -740,7 +783,7 @@ impl StudioQueue {
     pub fn mark_holder_needs_recovery(&self, studio_id: &str, owner_id: &str) -> io::Result<bool> {
         self.with_locked_state(studio_id, |state, _| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id {
+                if holder.owner_id == owner_id && holder.pid == std::process::id() {
                     holder.needs_recovery = true;
                     holder.last_recovery_ms = None;
                     return true;
@@ -769,18 +812,27 @@ impl StudioQueue {
         }
         self.with_locked_state(studio_id, |state, now| {
             for edit in state.active_edits.iter_mut() {
-                if edit.owner_id == owner_id && edit_ids.iter().any(|id| id == &edit.id) {
+                if edit.owner_id == owner_id
+                    && edit.pid == std::process::id()
+                    && edit_ids.iter().any(|id| id == &edit.id)
+                {
                     edit.heartbeat_ms = now;
                 }
             }
             for op in state.active_ops.iter_mut() {
-                if op.owner_id == owner_id && op_ids.iter().any(|id| id == &op.id) {
+                if op.owner_id == owner_id
+                    && op.pid == std::process::id()
+                    && op_ids.iter().any(|id| id == &op.id)
+                {
                     op.heartbeat_ms = now;
                 }
             }
             if touch_holder {
                 if let Some(holder) = state.holder.as_mut() {
-                    if holder.owner_id == owner_id && !holder.needs_recovery {
+                    if holder.owner_id == owner_id
+                        && holder.pid == std::process::id()
+                        && !holder.needs_recovery
+                    {
                         holder.last_activity_ms = now;
                     }
                 }
@@ -791,7 +843,10 @@ impl StudioQueue {
     pub fn mark_play_active(&self, studio_id: &str, owner_id: &str) -> io::Result<bool> {
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id {
+                if holder.owner_id == owner_id
+                    && holder.pid == std::process::id()
+                    && !holder.needs_recovery
+                {
                     holder.play_active = true;
                     holder.last_activity_ms = now;
                     return true;
@@ -803,7 +858,11 @@ impl StudioQueue {
 
     pub fn mark_timed_out(&self, studio_id: &str, owner_id: &str) -> io::Result<()> {
         self.with_locked_state(studio_id, |state, now| {
-            if let Some(waiter) = state.waiters.iter_mut().find(|w| w.owner_id == owner_id) {
+            if let Some(waiter) = state
+                .waiters
+                .iter_mut()
+                .find(|w| w.owner_id == owner_id && w.pid == std::process::id())
+            {
                 waiter.timed_out_at_ms = Some(now);
             }
         })
@@ -812,7 +871,10 @@ impl StudioQueue {
     pub fn touch_holder(&self, studio_id: &str, owner_id: &str) -> io::Result<bool> {
         self.with_locked_state(studio_id, |state, now| {
             if let Some(holder) = state.holder.as_mut() {
-                if holder.owner_id == owner_id {
+                if holder.owner_id == owner_id
+                    && holder.pid == std::process::id()
+                    && !holder.needs_recovery
+                {
                     holder.last_activity_ms = now;
                     return true;
                 }
@@ -823,16 +885,36 @@ impl StudioQueue {
 
     pub fn release_holder(&self, studio_id: &str, owner_id: &str) -> io::Result<bool> {
         self.with_locked_state(studio_id, |state, _| {
-            if state
-                .holder
-                .as_ref()
-                .is_some_and(|h| h.owner_id == owner_id)
-            {
+            if state.holder.as_ref().is_some_and(|h| {
+                h.owner_id == owner_id && h.pid == std::process::id() && !h.needs_recovery
+            }) {
                 state.holder = None;
                 true
             } else {
                 false
             }
+        })
+    }
+
+    /// Request verified recovery only for the lease the caller inspected.
+    pub fn request_recovery_if_matches(
+        &self,
+        studio_id: &str,
+        owner_id: &str,
+        since_ms: u64,
+    ) -> io::Result<bool> {
+        self.with_locked_state(studio_id, |state, _| {
+            let Some(holder) = state.holder.as_mut() else {
+                return false;
+            };
+            if holder.owner_id != owner_id || holder.since_ms != since_ms {
+                return false;
+            }
+            if !holder.needs_recovery {
+                holder.needs_recovery = true;
+                holder.last_recovery_ms = None;
+            }
+            true
         })
     }
 
@@ -868,7 +950,11 @@ impl StudioQueue {
         } else {
             EditScope::Exclusive
         };
-        let id = format!("{}-{}", owner_id, EDIT_SEQ.fetch_add(1, Ordering::Relaxed));
+        let id = format!(
+            "{}-{pid}-{}",
+            owner_id,
+            EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         self.with_locked_state(studio_id, |state, now| {
             state.active_edits.push(ActiveEdit {
                 id: id.clone(),
@@ -910,16 +996,19 @@ impl StudioQueue {
             let Some(holder) = state.holder.as_ref() else {
                 return false;
             };
-            if holder.owner_id != owner_id || holder.kind != HoldKind::ManualPlay {
+            if holder.owner_id != owner_id
+                || holder.pid != std::process::id()
+                || holder.kind != HoldKind::ManualPlay
+            {
                 return false;
             }
             if holder.needs_recovery {
                 return false;
             }
-            let has_active_waiter = state
-                .waiters
-                .iter()
-                .any(|w| w.timed_out_at_ms.is_none() && w.owner_id != owner_id);
+            let has_active_waiter = state.waiters.iter().any(|w| {
+                w.timed_out_at_ms.is_none()
+                    && (w.owner_id != owner_id || w.pid != std::process::id())
+            });
             has_active_waiter && now.saturating_sub(holder.last_activity_ms) >= idle_hold_ms
         })
     }
@@ -927,11 +1016,9 @@ impl StudioQueue {
     pub fn held_studios_for_owner(&self, owner_id: &str) -> io::Result<Vec<String>> {
         let mut studios = Vec::new();
         for state in self.list_studios()? {
-            if state
-                .holder
-                .as_ref()
-                .is_some_and(|h| h.owner_id == owner_id)
-            {
+            if state.holder.as_ref().is_some_and(|h| {
+                h.owner_id == owner_id && h.pid == std::process::id() && !h.needs_recovery
+            }) {
                 studios.push(state.studio_id);
             }
         }
@@ -954,7 +1041,7 @@ impl StudioQueue {
         for studio_id in studio_ids {
             let _ = self.with_locked_state(&studio_id, |state, _| {
                 if let Some(holder) = state.holder.as_mut() {
-                    if holder.owner_id == owner_id {
+                    if holder.owner_id == owner_id && holder.pid == std::process::id() {
                         if unstopped_studios.contains(&studio_id) || holder.needs_recovery {
                             holder.needs_recovery = true;
                             holder.last_recovery_ms = None;
@@ -963,9 +1050,15 @@ impl StudioQueue {
                         }
                     }
                 }
-                state.waiters.retain(|w| w.owner_id != owner_id);
-                state.active_edits.retain(|e| e.owner_id != owner_id);
-                state.active_ops.retain(|o| o.owner_id != owner_id);
+                state
+                    .waiters
+                    .retain(|w| w.owner_id != owner_id || w.pid != std::process::id());
+                state
+                    .active_edits
+                    .retain(|e| e.owner_id != owner_id || e.pid != std::process::id());
+                state
+                    .active_ops
+                    .retain(|o| o.owner_id != owner_id || o.pid != std::process::id());
             });
         }
         Ok(())
@@ -1033,7 +1126,9 @@ impl StudioQueue {
         }
         self.with_locked_state(studio_id, |state, _| {
             let before = state.waiters.len();
-            state.waiters.retain(|w| w.owner_id != owner_id);
+            state
+                .waiters
+                .retain(|w| w.owner_id != owner_id || w.pid != std::process::id());
             state.waiters.len() != before
         })
     }
@@ -1148,8 +1243,11 @@ fn upsert_waiter(
     edit_target: Option<&str>,
     now: u64,
 ) -> u64 {
-    if let Some(existing) = state.waiters.iter_mut().find(|w| w.owner_id == owner_id) {
-        existing.pid = pid;
+    if let Some(existing) = state
+        .waiters
+        .iter_mut()
+        .find(|w| w.owner_id == owner_id && w.pid == pid)
+    {
         existing.heartbeat_ms = now;
         existing.timed_out_at_ms = None;
         existing.tool = tool.to_string();

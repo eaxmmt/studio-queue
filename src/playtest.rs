@@ -23,6 +23,16 @@ pub async fn run_playtest(
     recent_other_edits: &[EditRecord],
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> PlaytestOutcome {
+    let lost = || PlaytestOutcome {
+        response: Some(
+            json!({"content":[{"type":"text","text":"Playtest lost its Studio lease"}],"isError":true}),
+        ),
+        play_stopped: false,
+    };
+    let owns_lease = || queue.touch_holder(studio_id, owner_id).unwrap_or(false);
+    if !owns_lease() {
+        return lost();
+    }
     let started = Instant::now();
     let wait_seconds = args
         .and_then(|a| a.get("wait_seconds"))
@@ -62,7 +72,9 @@ pub async fn run_playtest(
         };
     }
 
-    let _ = queue.mark_play_active(studio_id, owner_id);
+    if !queue.mark_play_active(studio_id, owner_id).unwrap_or(false) {
+        return lost();
+    }
 
     let mut images: Vec<Value> = Vec::new();
     let mut step_lines: Vec<String> = Vec::new();
@@ -82,7 +94,9 @@ pub async fn run_playtest(
                 cancelled = true;
                 break;
             }
-            let _ = queue.touch_holder(studio_id, owner_id);
+            if !owns_lease() {
+                return lost();
+            }
             let action = step.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
                 "wait" => {
@@ -287,7 +301,9 @@ pub async fn run_playtest(
     let mut console_lines: Vec<String> = Vec::new();
     let mut console_error: Option<String> = None;
     if !cancelled && include_console {
-        let _ = queue.touch_holder(studio_id, owner_id);
+        if !owns_lease() {
+            return lost();
+        }
         let call_args = json!({ "studio_id": studio_id });
         if let Some(res) =
             call_cancellable(client, "get_console_output", call_args, cancel_rx).await
@@ -307,7 +323,9 @@ pub async fn run_playtest(
 
     let mut screenshot_error: Option<String> = None;
     if !cancelled && capture_screenshot {
-        let _ = queue.touch_holder(studio_id, owner_id);
+        if !owns_lease() {
+            return lost();
+        }
         let call_args = json!({
             "capture_id": "playtest_final",
             "studio_id": studio_id,
@@ -331,6 +349,9 @@ pub async fn run_playtest(
         "is_start": false,
         "studio_id": studio_id,
     });
+    if !owns_lease() {
+        return lost();
+    }
     let stop_res = client.call_tool("start_stop_play", stop_args).await;
     let mut stop_error = check_tool_result(&stop_res).err();
     let mut play_stopped = stop_error.is_none();

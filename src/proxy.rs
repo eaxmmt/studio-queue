@@ -654,6 +654,14 @@ pub async fn run_proxy_with_options(config: QueueConfig, options: ProxyOptions) 
     if child_still_running {
         let held = state.held_studios_snapshot();
         for studio_id in held {
+            if !state
+                .queue
+                .touch_holder(&studio_id, &state.owner_id)
+                .unwrap_or(false)
+            {
+                unstopped_studios.insert(studio_id);
+                continue;
+            }
             match state
                 .internal
                 .stop_play_and_verify(&studio_id, Duration::from_secs(2))
