@@ -50,25 +50,33 @@ priv fn upstream_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } 
     cmd
 }
 
-priv fn serve() -> u32 needs { std.sys.Host, Kernel32, std.tasks.Tasks } {
+/// Runs the proxy and ends the process with its exit code.
+priv fn run_loop(up: Upstream, cfg: Config, owner: str, pid: u32, observer: bool, events: std.sync.Channel<Event>) needs { ProxyIo } {
+    let proxy = Proxy.new(Queue { cfg: cfg.clone(), owner: owner.clone(), pid }, up, observer)
+    std.sys.Process.exit(std.num.min(proxy.serve(events), 255).to_u8())
+}
+
+priv fn serve() -> u8 needs { std.sys.Host, Kernel32, std.tasks.Tasks } {
     let pid = std.sys.Process.pid()
     let owner = env_text("STUDIO_QUEUE_OWNER") ?? "$pid"
+    let observer = (std.sys.Env.var("STUDIO_QUEUE_OBSERVER") ?? "") == "1"
+    let cfg = Config.from_env()
     let up = Upstream.spawn(upstream_command()) catch {
         e => {
             std.sys.Stdio.eprintln("[studio-queue] proxy error: $e")
             return 1
         }
     }
-    let observer = (std.sys.Env.var("STUDIO_QUEUE_OBSERVER") ?? "") == "1"
-    let proxy = Proxy.new(Queue { cfg: Config.from_env(), owner, pid }, up, observer)
     let signal = WakeSignal.new(pid)
     let events = std.sync.Channel.unbounded<Event>()
     scope {
         let client = fork { read_client(events) }
         let upstream = fork { read_upstream(up, events) }
         let wakes = fork { read_wakes(signal, events) }
-        // The readers may sit in a read that never ends, so leave without joining them.
-        std.sys.Process.exit(std.num.min(proxy.serve(events), 255).to_u8())
+        // The readers may sit in a read that never ends, so the loop leaves without joining them.
+        let served = fork { run_loop(up, cfg, owner, pid, observer, events) }
+        end_on_signal(events)
+        std.tasks.Task.join_ok(move served)
         std.tasks.Task.join_ok(move client)
         std.tasks.Task.join_ok(move upstream)
         std.tasks.Task.join_ok(move wakes)
@@ -77,10 +85,22 @@ priv fn serve() -> u32 needs { std.sys.Host, Kernel32, std.tasks.Tasks } {
     0
 }
 
+/// Treats Ctrl-C, Ctrl-Break and a closed console like a client that hung up.
+priv fn end_on_signal(events: std.sync.Channel<Event>) needs { std.sys.Signals, std.sys.Stdio } {
+    try {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term])?
+        defer std.sys.Signals.close(move watcher)?
+        while std.sys.Signals.wait(watcher, .None)?.is_none() {}
+        let _ = events.send(Event.ClientEnd)
+    } catch {
+        e => std.sys.Stdio.eprintln("[studio-queue] cannot watch for Ctrl-C: $e"),
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { Kernel32, std.tasks.PoolTasks } {
         let mode = std.sys.Env.arg(1) ?? "proxy"
-        if mode == "proxy" { return serve().to_u8() }
+        if mode == "proxy" { return serve() }
         if mode == "--version" || mode == "-V" {
             std.sys.Stdio.write_out("studio-queue-blood $VERSION\n") ?? ()
             return 0
