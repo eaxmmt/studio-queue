@@ -1,0 +1,327 @@
+/// The `playtest` tool as a state machine: it says what to ask Studio next and builds the final
+/// report, while `proxy.blood` does the talking. Mirrors `src/playtest.rs`.
+namespace studio_queue
+
+priv const MAX_CONSOLE_LINES: u64 = 200
+priv const MAX_STACK_FRAMES: u64 = 32
+
+/// Studio's answer to one of the proxy's own tool calls. When not `ok`, `text` is the error.
+pub struct Reply { ok: bool, text: str, images: Vec<str> = [] }
+
+pub fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn Reply.failed(why: str) -> Reply { Reply { ok: false, text: why.clone() } }
+
+/// Reads a JSON-RPC response to `tools/call`.
+pub fn Reply.of(msg: std.json.DocNode) -> Reply {
+    if msg.get("error") is .Some(e) { return Reply.failed(e.encode()) }
+    let .Some(result) = msg.get("result") else { return Reply.failed("upstream returned neither result nor error") }
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    if result.get("content") is .Some(content) {
+        let items = content.elems()
+        while items.next(content) is .Some(item) {
+            let kind = arg_str(.Some(item), "type") ?? ""
+            if kind == "image" { images.push(item.encode()) }
+            if kind == "text" { texts.push(arg_str(.Some(item), "text") ?? "") }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    let ok = !(arg_bool(.Some(result), "isError") ?? false)
+    if !ok && text.is_empty() { text = "tool returned isError=true" }
+    Reply { ok, text, images }
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Start, Settle, Step(u64), Console, FinalShot, Stop }
+
+/// What the proxy must do before calling [[Playtest.advance]] again.
+pub enum Next { Call { tool: str, args: str }, Sleep { ms: u64 }, Stop }
+
+pub struct Playtest {
+    key: str,
+    studio: str,
+    stage: Stage = Stage.Start,
+    cancelled: bool = false,
+    /// The internal request being awaited, or `""`; it, a pause or a timeout ends at `due`.
+    ask: str = "",
+    due: u64 = 0,
+    priv args: str,
+    priv edits: Vec<EditRecord>,
+    priv started: u64,
+    priv filter: str,
+    priv action: str = "",
+    priv label: str = "",
+    priv failed: bool = false,
+    priv steps: Vec<str> = [],
+    priv console: str = " none",
+    priv shot_error: str = "",
+    priv images: Vec<str> = [],
+}
+
+priv fn seconds_ms(args: Option<std.json.DocNode>, key: str) -> u64 {
+    let secs: f64 = 1.0
+    if args is .Some(node) { if node.get(key) is .Some(v) { secs = v.as_f64() ?? 1.0 } }
+    (std.num.clamp(secs, 0.0, 30.0) * 1000.0).to_u64()
+}
+
+pub fn Playtest.new(key: str, studio: str, args: str, move edits: Vec<EditRecord>, now: u64) -> Playtest {
+    let filter = "errors"
+    if (try std.json.Doc.parse(args)) is .Ok(doc) { filter = arg_str(.Some(doc.root()), "console_filter") ?? "errors" }
+    Playtest { key: key.clone(), studio: studio.clone(), args: args.clone(), edits, started: now, filter }
+}
+
+/// A tool call for this Studio; `fields` are further JSON members, each starting with a comma.
+priv fn Playtest.call(p: Playtest, tool: str, fields: str) -> Next {
+    Next.Call { tool: tool.clone(), args: "{\"studio_id\":${json_str(p.studio)}$fields}" }
+}
+
+pub fn Playtest.begin(p: Playtest) -> Next { p.call("start_stop_play", ",\"is_start\":true") }
+
+priv fn copy_fields(mut out: str, step: std.json.DocNode, keys: [str]) {
+    for key in keys { if step.get(key) is .Some(v) { out.push(",\"$key\":${v.encode()}") } }
+}
+
+priv fn Playtest.step(mut p: Playtest, step: std.json.DocNode, number: u64) -> Next {
+    let some = Option.Some(step)
+    p.action = arg_str(some, "action") ?? ""
+    p.label = p.action.clone()
+    let model = arg_str(some, "datamodel_type") ?? (if p.action == "luau" { "Server" } else { "Client" })
+    let fields = ",\"datamodel_type\":${json_str(model)}"
+    if p.action == "wait" {
+        let ms = seconds_ms(some, "seconds")
+        p.label = "wait ${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 2)}s"
+        return Next.Sleep { ms }
+    }
+    if p.action == "luau" {
+        p.label = "luau ($model)"
+        return p.call("execute_luau", "$fields,\"code\":${json_str(arg_str(some, "code") ?? "")}")
+    }
+    if p.action == "screenshot" {
+        let shot = ",\"capture_id\":${json_str(arg_str(some, "capture_id") ?? "playtest_$number")}"
+        copy_fields(mut shot, step, ["camera_position", "look_at_position"])
+        return p.call("screen_capture", shot)
+    }
+    if p.action == "console" { return p.call("get_console_output", "") }
+    if p.action == "navigate" {
+        copy_fields(mut fields, step, ["x", "y", "z", "instance_path", "speed_multiplier"])
+        return p.call("character_navigation", fields)
+    }
+    if p.action == "keyboard" || p.action == "mouse" {
+        if step.get("actions") is .None { fields.push(",\"actions\":[]") }
+        copy_fields(mut fields, step, ["actions", "plugin_gui_id"])
+        return p.call("user_${p.action}_input", fields)
+    }
+    p.failed = true
+    p.steps.push("$number. unknown action '${p.action}'")
+    p.enter(.Console)
+}
+
+/// Moves to `stage`, or past it when the caller did not ask for it.
+priv fn Playtest.enter(mut p: Playtest, stage: Stage) -> Next {
+    let text = p.args.clone()
+    let .Ok(doc) = (try std.json.Doc.parse(text)) else { p.stage = .Stop; return Next.Stop }
+    let args = Option.Some(doc.root())
+    p.stage = if p.cancelled { Stage.Stop } else { stage }
+    match p.stage {
+        .Start => p.begin(),
+        .Settle => {
+            let ms = seconds_ms(args, "wait_seconds")
+            if ms > 0 { Next.Sleep { ms } } else { p.enter(.Step(0)) }
+        },
+        .Step(i) => {
+            if !p.failed && doc.root().get("steps") is .Some(steps) && steps.at(i) is .Some(step) {
+                return p.step(step, i + 1)
+            }
+            p.enter(.Console)
+        },
+        .Console => if arg_bool(args, "include_console") ?? true { p.call("get_console_output", "") } else { p.enter(.FinalShot) },
+        .FinalShot => if arg_bool(args, "capture_screenshot") ?? false {
+            p.call("screen_capture", ",\"capture_id\":\"playtest_final\"")
+        } else {
+            p.enter(.Stop)
+        },
+        .Stop => Next.Stop,
+    }
+}
+
+priv fn Playtest.step_done(mut p: Playtest, number: u64, move reply: Reply) {
+    if !reply.ok {
+        p.failed = true
+        p.steps.push("$number. ${p.label}: ERROR — ${reply.text}")
+        return
+    }
+    let count = reply.images.len()
+    let line = "$number. ${p.label}: ok"
+    if p.action == "luau" && !reply.text.is_empty() { line.push(" — ${first_line(reply.text, 160)}") }
+    if p.action == "screenshot" {
+        line.push(" ($count image${if count == 1 { "" } else { "s" }})")
+        p.images.append_move(move reply.images)
+    }
+    if p.action == "console" {
+        let found = filter_console(reply.text, p.filter)
+        line = "$number. console (${p.filter}): ${if found.is_empty() { "clean" } else { std.text.join(found, " | ") }}"
+    }
+    p.steps.push(move line)
+}
+
+/// Takes the result of the last [[Next]] (a pause counts as an empty success) and moves on.
+pub fn Playtest.advance(mut p: Playtest, move reply: Reply) -> Next {
+    match p.stage {
+        .Start => p.enter(.Settle),
+        .Settle => p.enter(.Step(0)),
+        .Step(i) => {
+            if !p.cancelled { p.step_done(i + 1, move reply) }
+            p.enter(.Step(i + 1))
+        },
+        .Console => {
+            if !reply.ok {
+                p.console = " failed to fetch — ${reply.text}"
+            } else {
+                let found = filter_console(reply.text, p.filter)
+                if !found.is_empty() { p.console = "\n  ${std.text.join(found, "\n  ")}\n" }
+            }
+            p.enter(.FinalShot)
+        },
+        .FinalShot => {
+            if reply.ok { p.images.append_move(move reply.images) } else { p.shot_error = move reply.text }
+            p.enter(.Stop)
+        },
+        .Stop => Next.Stop,
+    }
+}
+
+/// Skips to the stop. A Start already sent is awaited first, so that Stop cannot overtake it.
+pub fn Playtest.cancel(mut p: Playtest) -> Option<Next> {
+    p.cancelled = true
+    if p.stage == .Start || p.stage == .Stop { return .None }
+    .Some(p.enter(.Stop))
+}
+
+/// A tool result holding `text`.
+pub fn text_result(text: str, is_error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_str(text)}}],\"isError\":$is_error}"
+}
+
+/// The tool result, once Studio stopped or refused to with `stop_error`.
+pub fn Playtest.report(p: Playtest, stop_error: str, now: u64) -> str {
+    let failed = p.failed || !stop_error.is_empty()
+    let secs = std.text.fmt_f64_fixed((now - p.started).to_f64() / 1e9, 2)
+    let out = "Playtest ${if failed { "completed with errors" } else { "passed" }} in ${secs}s (studio: ${p.studio})."
+    if !p.steps.is_empty() { out.push("\nSteps:\n  ${std.text.join(p.steps, "\n  ")}\n") }
+    let args = std.json.Doc.parse(p.args) catch { std.json.Bad { .. } => { return text_result(out, true) } }
+    if arg_bool(.Some(args.root()), "include_console") ?? true { out.push("\nConsole (${p.filter}):${p.console}") }
+    if !p.shot_error.is_empty() { out.push("\nFinal screenshot failed: ${p.shot_error}") }
+    if !stop_error.is_empty() {
+        out.push("\n[studio-queue] Warning: failed to stop Play mode cleanly — $stop_error")
+    }
+    if recent_edits_notice(p.edits) is .Some(notice) { out.push("\n$notice") }
+    let content = "{\"type\":\"text\",\"text\":${json_str(out.trim())}}"
+    for image in p.images { content.push(",$image") }
+    "{\"content\":[$content],\"isError\":$failed}"
+}
+
+priv struct Block { lines: Vec<str>, count: u64 = 1 }
+
+priv fn contains_any(text: str, wanted: [str]) -> bool {
+    for w in wanted { if text.contains(w) { return true } }
+    false
+}
+
+priv fn is_wanted(lower: str, filter: str) -> bool {
+    filter == "all" || (filter == "warnings" && lower.contains("warn")) ||
+        contains_any(lower, ["error", "exception", "failed", "stack begin", "stack end", "attempt to"])
+}
+
+/// The console lines that `filter` (`errors`, `warnings` or `all`) asks for. Each error keeps the
+/// `Stack Begin .. Stack End` block after it, and repeats of the same error and stack are counted.
+pub fn filter_console(raw: str, filter: str) -> Vec<str> {
+    let blocks: Vec<Block> = []
+    let in_stack = false
+    let frames: u64 = 0
+    let last_kept = false
+    // An `error("...")` message without the word "error" is only recognised by its stack.
+    let unkept = ""
+    for untrimmed in raw.lines() {
+        let line = untrimmed.trim()
+        if line.is_empty() { continue }
+        let lower = std.text.ascii_lower_str(line)
+        if in_stack && !lower.contains("stack begin") {
+            let last = blocks.len() - 1
+            blocks[last].lines.push(move line)
+            frames += 1
+            in_stack = !lower.contains("stack end") && frames < MAX_STACK_FRAMES
+        } else if lower.contains("stack begin") {
+            in_stack = true
+            frames = 0
+            if !last_kept { blocks.push(Block { lines: if unkept.is_empty() { [] } else { [unkept.clone()] } }) }
+            let last = blocks.len() - 1
+            blocks[last].lines.push(move line)
+            unkept = ""
+            last_kept = false
+        } else if is_wanted(lower, filter) {
+            blocks.push(Block { lines: [move line] })
+            unkept = ""
+            last_kept = true
+        } else {
+            unkept = move line
+            last_kept = false
+        }
+    }
+    let unique: Vec<Block> = []
+    for block in move blocks {
+        if unique.find_index({ b => b.lines == block.lines }) is .Some(i) {
+            unique[i].count += 1
+        } else {
+            unique.push(move block)
+        }
+    }
+    let out: Vec<str> = []
+    for block in unique {
+        for i in 0..block.lines.len() {
+            out.push(if i == 0 && block.count > 1 { "${block.lines[i]} (x${block.count})" } else { block.lines[i].clone() })
+        }
+    }
+    if out.len() > MAX_CONSOLE_LINES {
+        let omitted = out.len() - MAX_CONSOLE_LINES
+        out.truncate(MAX_CONSOLE_LINES)
+        out.push("... ($omitted more console lines omitted)")
+    }
+    out
+}
+
+test "console output is filtered and repeats are counted" {
+    let raw = "Info: Booted\nWarn: Slow load\nError: Nil value\nError: Nil value\nError: Nil value\n"
+    assert filter_console(raw, "errors") == ["Error: Nil value (x3)"]
+    assert filter_console(raw, "warnings") == ["Warn: Slow load", "Error: Nil value (x3)"]
+    assert filter_console(raw, "all") == ["Info: Booted", "Warn: Slow load", "Error: Nil value (x3)"]
+}
+
+test "an error keeps its own stack trace" {
+    let raw = "Error: First failure\nInfo: Unrelated log\nHealth:42: player health invalid\nStack Begin\nScript 'Health', Line 42\nStack End\nHealth:42: player health invalid\nStack Begin\nScript 'Health', Line 42\nStack End\n"
+    assert filter_console(raw, "errors") == [
+        "Error: First failure", "Health:42: player health invalid (x2)", "Stack Begin", "Script 'Health', Line 42", "Stack End",
+    ]
+}
+
+test "a playtest runs its steps, collects the console and always stops" {
+    let args = r#"{"studio_id":"s1","wait_seconds":0,"steps":[{"action":"luau","code":"x()"},{"action":"wait"}]}"#
+    let p = Playtest.new("1", "s1", args, [], 0)
+    let ok = Reply { ok: true, text: "42" }
+    assert p.advance(ok.clone()) is .Call { tool: "execute_luau", .. }
+    assert p.advance(Reply.failed("boom")) is .Call { tool: "get_console_output", .. }
+    assert p.advance(ok.clone()) is .Stop
+    let text = p.report("", 1_500_000_000)
+    assert text.contains("completed with errors in 1.50s (studio: s1)")
+    assert text.contains("1. luau (Server): ERROR — boom")
+    assert text.contains("Console (errors): none")
+}
+
+test "a cancelled playtest waits for Start before it stops" {
+    let p = Playtest.new("1", "s1", "{}", [], 0)
+    assert p.cancel() is .None
+    assert p.advance(Reply { ok: true, text: "" }) is .Stop
+}
+
+/// How `tools/list` describes the tool.
+pub const PLAYTEST_SCHEMA: str = r#"{"name": "playtest","description": "Run an atomic queued Roblox Studio playtest session: starts Play mode, executes optional steps, collects filtered console output and screenshots, and always stops Play mode when finished.","inputSchema": {"type": "object","properties": {"studio_id": {"type": "string","description": "Target Roblox Studio instance ID. Call list_roblox_studios to get available Studio IDs."},"wait_seconds": {"type": "number","description": "Seconds to wait after starting Play mode before running steps (default 1.0, clamped 0..30)."},"steps": {"type": "array","description": "Optional sequence of actions to run during Play mode.","items": {"type": "object","properties": {"action": {"type": "string","enum": ["luau", "wait", "screenshot", "console", "keyboard", "mouse", "navigate"]},"code": { "type": "string" },"datamodel_type": { "type": "string", "enum": ["Client", "Server", "Edit"] },"seconds": { "type": "number" },"capture_id": { "type": "string" },"camera_position": { "type": "array", "items": { "type": "number" } },"look_at_position": { "type": "array", "items": { "type": "number" } },"actions": { "type": "array" },"plugin_gui_id": { "type": "string" },"x": { "type": "number" },"y": { "type": "number" },"z": { "type": "number" },"instance_path": { "type": "string" },"speed_multiplier": { "type": "number" }},"required": ["action"]}},"include_console": {"type": "boolean","description": "Fetch console output before stopping (default true)."},"console_filter": {"type": "string","enum": ["errors", "warnings", "all"],"description": "Console severity filter (default 'errors')."},"capture_screenshot": {"type": "boolean","description": "Take a final screenshot before stopping (default false)."}},"required": ["studio_id"]}}"#

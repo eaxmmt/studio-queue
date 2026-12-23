@@ -1,0 +1,749 @@
+/// The proxy: one event loop that owns all state.
+///
+/// Two readers turn the client's and the upstream's output into [[Event]]s. Everything else happens
+/// on the loop's thread, so nothing here needs a lock and calls cannot race their cancellation.
+/// Mirrors `src/proxy.rs`.
+namespace studio_queue
+
+pub enum Event { Client(Vec<u8>), Upstream(Vec<u8>), ClientEnd, UpstreamEnd }
+
+priv const MS: u64 = 1_000_000
+priv const NEVER: u64 = 0xffff_ffff_ffff_ffff
+priv const PLAYTEST_CALL_MS: u64 = 60_000
+priv const CHECK_MS: u64 = 10_000
+priv const SHUTDOWN_CHECK_MS: u64 = 2_000
+priv const FLUSH_BYTES: u64 = 65_536
+/// Marks the ids of the proxy's own requests.
+priv const ASK_PREFIX: str = "__sq_"
+
+/// A client's tool call that is waiting for its turn.
+priv struct Call {
+    key: str,
+    class: ToolClass,
+    tool: str,
+    studio: str,
+    target: str,
+    scope: EditScope,
+    args: str,
+    line: Vec<u8> = [],
+    due: u64 = 0,
+    /// Set by the first attempt.
+    deadline: u64 = 0,
+    settling_since: Option<u64> = Option.None,
+    /// A check for this call failed, so it may time out instead of starting another.
+    check_failed: bool = false,
+}
+
+/// A forwarded request whose response the proxy must see.
+priv enum Tracked {
+    ToolsList,
+    Edit { studio: str, id: str },
+    Op { studio: str, id: str },
+    PlayStart { studio: str, subagent: bool, edits: Vec<EditRecord> },
+    PlayStop { studio: str },
+}
+
+@derive(Copy, Eq)
+priv enum Probe { First, Stopping, Last }
+
+/// What to do once a [[Check]] knows whether Studio is in Edit mode.
+priv enum Then {
+    /// Free the lease that `key` waits behind.
+    Retry { key: str, owner: str, since_ms: u64 },
+    /// End this proxy's lease, then pass on the response that ended it.
+    Answer { line: Vec<u8>, forget: bool },
+    EvictIdle,
+    EndPlaytest { key: str },
+    Exit,
+}
+
+/// Finds out whether a Studio is in Edit mode, if `may_stop` by stopping Play.
+priv struct Check {
+    studio: str,
+    stage: Probe,
+    may_stop: bool,
+    timeout_ms: u64,
+    ask: str = "",
+    due: u64 = 0,
+    error: str = "",
+    then: Then,
+}
+
+pub struct Proxy {
+    priv q: Queue,
+    priv up: Upstream,
+    priv observer: bool,
+    priv to_client: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv to_upstream: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv calls: Vec<Call> = [],
+    priv tracked: Map<str, Tracked> = Map.new(),
+    priv checks: Vec<Check> = [],
+    priv playtests: Vec<Playtest> = [],
+    /// Studios this proxy may have left in Play mode.
+    priv held: Vec<str> = [],
+    priv next_ask: u64 = 1,
+    /// When to send the next heartbeat; `0` while there is nothing to keep alive.
+    priv beat_due: u64 = 0,
+}
+
+pub fn Proxy.new(move q: Queue, up: Upstream, observer: bool) -> Proxy { Proxy { q, up, observer } }
+
+priv fn Proxy.flush(mut p: Proxy) needs { std.sys.Host, Kernel32 } {
+    if !p.to_upstream.is_empty() {
+        // A closed pipe also ends the upstream's output, which ends the loop.
+        let _ = p.up.write(p.to_upstream.view_of())
+        p.to_upstream.clear()
+    }
+    if !p.to_client.is_empty() {
+        // A client that stopped reading also closes stdin, which ends the loop.
+        std.sys.Stdio.write_out(p.to_client.view_of()) catch { std.sys.IoError { .. } => () }
+        p.to_client.clear()
+    }
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, line: [u8]) {
+    out.push_bytes(line)
+    out.push_byte('\n')
+}
+
+priv fn Proxy.respond(mut p: Proxy, key: str, result: str) {
+    push_line(mut p.to_client, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"result\":$result}")
+}
+
+/// Sends the upstream a tool call of the proxy's own and returns its id.
+priv fn Proxy.ask(mut p: Proxy, tool: str, args: str) -> str {
+    let id = "$ASK_PREFIX${p.next_ask}"
+    p.next_ask += 1
+    push_line(mut p.to_upstream,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}")
+    id
+}
+
+priv fn Proxy.forget_held(mut p: Proxy, studio: str) { p.held.retain { s => s != studio } }
+
+priv fn log_io(what: str, e: std.sys.IoError) needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("[studio-queue] $what: $e")
+}
+
+priv fn Proxy.end_hold(mut p: Proxy, studio: str, stopped: bool) needs { std.sys.Host } {
+    p.q.end_hold(studio, stopped) catch { e => log_io("could not end the Play lease", e) }
+    if stopped { p.forget_held(studio) }
+}
+
+// Checks
+
+priv fn Proxy.start_check(mut p: Proxy, studio: str, stage: Probe, may_stop: bool, timeout_ms: u64, move then: Then) needs { std.sys.Host } {
+    p.ask_check(Check { studio: studio.clone(), stage, may_stop, timeout_ms, then })
+}
+
+priv fn Proxy.ask_check(mut p: Proxy, move c: Check) needs { std.sys.Host } {
+    let id = if c.studio == "default" { "" } else { "\"studio_id\":${json_str(c.studio)}" }
+    let timeout_ms = c.timeout_ms
+    if c.stage == .Stopping {
+        c.ask = p.ask("start_stop_play", "{\"is_start\":false${if id.is_empty() { "" } else { "," }}$id}")
+    } else {
+        c.ask = p.ask("get_studio_state", "{$id}")
+        timeout_ms = std.num.min(timeout_ms, CHECK_MS)
+    }
+    c.due = std.sys.Clock.now() + timeout_ms * MS
+    p.checks.push(move c)
+}
+
+priv fn Proxy.check_answered(mut p: Proxy, move c: Check, reply: Reply) needs { std.sys.Host, Kernel32 } {
+    if c.stage == .Stopping {
+        if reply.ok { p.check_done(move c, true); return }
+        c.error = reply.text.clone()
+        c.stage = .Last
+        p.ask_check(move c)
+        return
+    }
+    let in_edit = reply.ok && parse_studio_mode(reply.text) == .Edit
+    if !in_edit && c.stage == .First && c.may_stop {
+        c.stage = .Stopping
+        p.ask_check(move c)
+        return
+    }
+    p.check_done(move c, in_edit)
+}
+
+priv fn Proxy.check_done(mut p: Proxy, move c: Check, stopped: bool) needs { std.sys.Host, Kernel32 } {
+    let studio = c.studio.clone()
+    let error = c.error.clone()
+    match move c.then {
+        .Retry { key, owner, since_ms } => {
+            if stopped {
+                p.q.clear_if_matches(studio, owner, since_ms) catch { e => log_io("could not free the Play lease", e) }
+            }
+            for call in mut p.calls {
+                if call.key == key {
+                    call.check_failed = !stopped
+                    call.due = if stopped { 0 } else { std.sys.Clock.now() + 100 * MS }
+                }
+            }
+        },
+        .Answer { line, forget } => {
+            p.end_hold(studio, stopped)
+            if forget { p.forget_held(studio) }
+            push_line(mut p.to_client, line)
+        },
+        .EvictIdle => p.end_hold(studio, stopped),
+        .EndPlaytest { key } => {
+            let .Some(i) = p.playtests.find_index({ t => t.key == key }) else { return }
+            let .Some(t) = p.playtests.try_remove(i) else { return }
+            let report = t.report(if stopped { "" } else { error }, std.sys.Clock.now())
+            p.end_playtest(move t, stopped, report)
+        },
+        .Exit => if stopped { p.forget_held(studio) },
+    }
+}
+
+// Playtests
+
+priv fn Proxy.end_playtest(mut p: Proxy, move t: Playtest, stopped: bool, result: str) needs { std.sys.Host } {
+    p.end_hold(t.studio, stopped)
+    if !t.cancelled { p.respond(t.key, result) }
+    p.unpark(t.studio)
+}
+
+/// Lets the next `playtest` for `studio` have its turn.
+priv fn Proxy.unpark(mut p: Proxy, studio: str) {
+    for c in mut p.calls { if c.class == .Playtest && c.studio == studio && c.deadline == 0 { c.due = 0 } }
+}
+
+priv fn Proxy.run_playtest(mut p: Proxy, move t: Playtest, move next: Next) needs { std.sys.Host, Kernel32 } {
+    let now = std.sys.Clock.now()
+    t.ask = ""
+    if next is .Sleep { ms } {
+        t.due = now + ms * MS
+        p.playtests.push(move t)
+        return
+    }
+    if !p.q.touch_holder(t.studio) {
+        p.end_playtest(move t, false, text_result("Playtest lost its Studio lease", true))
+        return
+    }
+    t.due = NEVER
+    match move next {
+        .Call { tool, args } => {
+            t.ask = p.ask(tool, args)
+            t.due = now + PLAYTEST_CALL_MS * MS
+        },
+        .Stop => p.start_check(t.studio, .Stopping, true, PLAYTEST_CALL_MS, Then.EndPlaytest { key: t.key.clone() }),
+        .Sleep { .. } => (),
+    }
+    p.playtests.push(move t)
+}
+
+priv fn Proxy.playtest_answered(mut p: Proxy, move t: Playtest, move reply: Reply) needs { std.sys.Host, Kernel32 } {
+    if t.stage == .Start {
+        if !reply.ok {
+            p.end_playtest(move t, true, text_result("Playtest failed to start: ${reply.text}", true))
+            return
+        }
+        // A lost lease shows up at the next step.
+        let _ = p.q.mark_play_active(t.studio)
+    }
+    let next = t.advance(move reply)
+    p.run_playtest(move t, move next)
+}
+
+// Waiting calls
+
+priv fn Proxy.refuse(mut p: Proxy, c: Call, why: str) {
+    p.respond(c.key, text_result(why, true))
+    if c.class == .Playtest { p.unpark(c.studio) }
+}
+
+/// Gives up on a call, keeping its place in line for a retry.
+priv fn Proxy.time_out(mut p: Proxy, c: Call, why: str) needs { std.sys.Host } {
+    p.q.mark_timed_out(c.studio) catch { e => log_io("could not keep the place in line", e) }
+    p.refuse(c, why)
+}
+
+priv fn Proxy.grace(p: Proxy) -> str {
+    let ms = p.q.cfg.retry_grace_ms
+    if ms >= 1000 { "${(ms + 999) / 1000}s" } else { "${ms}ms" }
+}
+
+/// Tries to start `c`; `true` if it must keep waiting.
+priv fn Proxy.attempt(mut p: Proxy, mut c: Call) -> bool needs { std.sys.Host, Kernel32 } {
+    let now = std.sys.Clock.now()
+    if c.class == .Playtest && c.deadline == 0 {
+        if c.studio == "default" {
+            p.refuse(c, "playtest requires a non-empty 'studio_id' (call list_roblox_studios to get available Studio IDs).")
+            return false
+        }
+        let busy = p.playtests.any { t => t.studio == c.studio } ||
+            p.calls.any { o => o.class == .Playtest && o.studio == c.studio && o.deadline != 0 }
+        if busy { c.due = NEVER; return true }
+    }
+    if c.deadline == 0 { c.deadline = now + p.q.cfg.wait_ms * MS }
+    let settle = match c.settling_since { .Some(t) => now - t < p.q.cfg.max_edit_wait_ms * MS, .None => true }
+    let kind = if c.class == .Playtest || c.tool == "subagent" { HoldKind.Playtest } else { HoldKind.ManualPlay }
+    let outcome = try {
+        match c.class {
+            .PlayStart | .Playtest => p.q.acquire_play(c.studio, kind, c.tool, settle)?,
+            .PlayStop => p.q.stop_play(c.studio, c.tool)?,
+            .Edit => p.q.begin_edit(c.studio, c.tool, c.target, c.scope)?,
+            .Runtime | .NonBlocking => p.q.begin_op(c.studio, c.tool)?,
+        }
+    } catch {
+        e => {
+            p.refuse(c, "studio-queue lock error: $e")
+            return false
+        }
+    }
+    match move outcome {
+        .Granted { id, edits } => { p.start(c, id, move edits); false },
+        .WaitingForEdits { remaining_ms, active_work } => p.wait_for_edits(mut c, now, remaining_ms, active_work),
+        .Busy(b) => p.wait_in_line(mut c, now, b),
+    }
+}
+
+priv fn Proxy.start(mut p: Proxy, c: Call, id: str, move edits: Vec<EditRecord>) needs { std.sys.Host, Kernel32 } {
+    let studio = c.studio.clone()
+    let is_play = c.class == .PlayStart || c.class == .Playtest
+    if is_play && !p.held.contains(studio) { p.held.push(studio.clone()) }
+    if c.class == .Playtest {
+        let t = Playtest.new(c.key, studio, c.args, move edits, std.sys.Clock.now())
+        let first = t.begin()
+        p.run_playtest(move t, move first)
+        return
+    }
+    p.tracked.insert(c.key.clone(), match c.class {
+        .PlayStart => Tracked.PlayStart { studio, subagent: c.tool == "subagent", edits },
+        .PlayStop => Tracked.PlayStop { studio },
+        .Edit => Tracked.Edit { studio, id: id.clone() },
+        .Runtime | .Playtest | .NonBlocking => Tracked.Op { studio, id: id.clone() },
+    })
+    push_line(mut p.to_upstream, c.line)
+}
+
+priv fn Proxy.wait_for_edits(mut p: Proxy, mut c: Call, now: u64, remaining_ms: u64, active: bool) -> bool needs { std.sys.Host } {
+    let since = c.settling_since ?? now
+    c.settling_since = .Some(since)
+    let end = if active { std.num.min(c.deadline, since + p.q.cfg.max_edit_wait_ms * MS) } else { c.deadline }
+    if now >= end {
+        let why = if active {
+            "active edits or operations from another agent are still in progress"
+        } else {
+            "settling recent edits from another agent"
+        }
+        p.time_out(c, "Roblox Studio '${c.studio}' is busy ($why). Your place in line is reserved for ${p.grace()} — retry this exact call.")
+        return false
+    }
+    let most = std.num.max(std.num.min((end - now) / MS, 100), 20)
+    c.due = now + std.num.clamp(remaining_ms, 20, most) * MS
+    true
+}
+
+priv fn Proxy.wait_in_line(mut p: Proxy, mut c: Call, now: u64, b: Busy) -> bool needs { std.sys.Host } {
+    let late = now >= c.deadline
+    if b.holder is .Some(h) && (b.recover || b.force_stop || b.probe) && !(late && c.check_failed) {
+        c.due = NEVER
+        let then = Then.Retry { key: c.key.clone(), owner: h.owner_id.clone(), since_ms: h.since_ms }
+        let first = if b.force_stop { Probe.Stopping } else { Probe.First }
+        p.start_check(c.studio, first, b.recover || b.force_stop, CHECK_MS, move then)
+        return true
+    }
+    if late {
+        let place = "(queue position ${b.position}/${b.queue_len}). Your place in line is reserved for ${p.grace()} — retry"
+        let stuck = match b.holder { .Some(h) => h.needs_recovery, .None => false }
+        p.time_out(c, if stuck {
+            "Roblox Studio '${c.studio}' is still in Play mode after an interrupted or failed stop $place once Studio returns to Edit mode or run `studio-queue clear`."
+        } else {
+            "Roblox Studio '${c.studio}' is busy $place this exact call."
+        })
+        return false
+    }
+    c.due = now + std.num.clamp((c.deadline - now) / MS, 10, 100) * MS
+    true
+}
+
+// Client messages
+
+priv enum Route { Blank, Forward, ToolsList(str), Cancel(str), Queue(Call) }
+
+priv fn route(line: [u8], observer: bool) -> Route {
+    if std.bytes.trim_ascii(line).is_empty() { return .Blank }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(line)) else { return .Forward }
+    let msg = Option.Some(doc.root())
+    let method = arg_str(msg, "method") ?? ""
+    let params = doc.root().get("params")
+    if method == "notifications/cancelled" {
+        let .Some(target) = params else { return .Forward }
+        return match target.get("requestId") { .Some(id) => .Cancel(id.encode()), .None => .Forward }
+    }
+    let .Some(id) = doc.root().get("id") else { return .Forward }
+    if method == "tools/list" { return .ToolsList(id.encode()) }
+    if method != "tools/call" { return .Forward }
+    let tool = arg_str(params, "name") ?? ""
+    let args: Option<std.json.DocNode> = match params { .Some(node) => node.get("arguments"), .None => .None }
+    let class = classify(tool, args)
+    if class == .NonBlocking || (observer && is_observer_read(tool, args)) { return .Forward }
+    let studio = studio_of(args)
+    if studio.is_empty() { studio = "default" }
+    .Queue(Call {
+        key: id.encode(), class, studio, target: edit_target(tool, args), scope: edit_scope(tool, args),
+        args: if class == .Playtest && args is .Some(node) { node.encode() } else { "" },
+        tool,
+    })
+}
+
+pub fn Proxy.from_client(mut p: Proxy, move line: Vec<u8>) needs { std.sys.Host, Kernel32 } {
+    match move route(line, p.observer) {
+        .Blank => (),
+        .Forward => push_line(mut p.to_upstream, line),
+        .ToolsList(key) => {
+            p.tracked.insert(move key, Tracked.ToolsList)
+            push_line(mut p.to_upstream, line)
+        },
+        .Cancel(key) => if p.cancel(key) { push_line(mut p.to_upstream, line) },
+        .Queue(call) => {
+            call.line = move line
+            p.calls.push(move call)
+        },
+    }
+}
+
+/// Stops waiting for `key`; `true` if the upstream knows the request and must be told too.
+priv fn Proxy.cancel(mut p: Proxy, key: str) -> bool needs { std.sys.Host, Kernel32 } {
+    if p.calls.find_index({ c => c.key == key }) is .Some(i) {
+        let .Some(c) = p.calls.try_remove(i) else { return false }
+        if !p.calls.any({ o => o.studio == c.studio && o.deadline != 0 }) {
+            p.q.remove_waiter(c.studio) catch { e => log_io("could not leave the line", e) }
+        }
+        if c.class == .Playtest { p.unpark(c.studio) }
+        return false
+    }
+    if p.playtests.find_index({ t => t.key == key }) is .Some(i) {
+        let .Some(t) = p.playtests.try_remove(i) else { return false }
+        if t.cancel() is .Some(next) { p.run_playtest(move t, move next) } else { p.playtests.push(move t) }
+        return false
+    }
+    // Servers may leave a cancelled request unanswered.
+    match p.tracked.get_view(key) {
+        .Some(.Edit { .. } | .Op { .. } | .PlayStart { subagent: true, .. }) => (),
+        _ => { return true },
+    }
+    match move p.tracked.remove(key) {
+        .Some(.Edit { studio, id }) => p.finish_edit(studio, id, false),
+        .Some(.Op { studio, id }) => p.finish_op(studio, id),
+        .Some(.PlayStart { studio, .. }) => {
+            p.end_hold(studio, false)
+            p.forget_held(studio)
+        },
+        _ => (),
+    }
+    true
+}
+
+priv fn Proxy.finish_edit(p: Proxy, studio: str, id: str, recorded: bool) needs { std.sys.Host } {
+    p.q.end_edit(studio, id, recorded) catch { e => log_io("could not end the edit", e) }
+}
+
+priv fn Proxy.finish_op(p: Proxy, studio: str, id: str) needs { std.sys.Host } {
+    p.q.end_op(studio, id) catch { e => log_io("could not end the operation", e) }
+}
+
+// Upstream messages
+
+priv enum Answer { Blank, Other, Own { id: str, reply: Reply }, Response { key: str, failed: bool } }
+
+priv fn read_answer(line: [u8]) -> Answer {
+    if std.bytes.trim_ascii(line).is_empty() { return .Blank }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(line)) else { return .Other }
+    let msg = doc.root()
+    let .Some(id) = msg.get("id") else { return .Other }
+    if id.as_str() is .Some(text) && text.starts_with(ASK_PREFIX) { return Answer.Own { id: text, reply: Reply.of(msg) } }
+    let failed = msg.get("error").is_some()
+    let result = msg.get("result")
+    if !failed && result.is_none() { return .Other }
+    Answer.Response { key: id.encode(), failed: failed || (arg_bool(result, "isError") ?? false) }
+}
+
+/// Copies `node` with `item` appended to the array at `path`.
+priv fn append_at(node: std.json.DocNode, path: [str], item: str, mut out: str) {
+    if path.is_empty() {
+        let list = node.encode()
+        out.push(list[0u64..list.len() - 1])
+        if node.len() > 0 { out.push(",") }
+        out.push("$item]")
+        return
+    }
+    out.push("{")
+    let fields = node.fields()
+    let first = true
+    while fields.next(node) is .Some(f) {
+        if !first { out.push(",") }
+        first = false
+        out.push("${json_str(f.key_str())}:")
+        if f.key_eq(path[0]) { append_at(f.value, path[1u64..path.len()], item, mut out) } else { out.push(f.value.encode()) }
+    }
+    out.push("}")
+}
+
+/// `line` with `item` appended to its `result.<list>`, or `line` itself if it has no such array or
+/// a tool named `unless` is already in it.
+priv fn with_result_item(move line: Vec<u8>, list: str, item: str, unless: str) -> Vec<u8> {
+    let changed = ""
+    if (try std.json.Doc.parse_bytes(line)) is .Ok(doc) {
+        if doc.root().get("result") is .Some(result) && result.get(list) is .Some(items) && items.is_array() {
+            let there = false
+            let each = items.elems()
+            while each.next(items) is .Some(e) { there = there || arg_str(.Some(e), "name") is .Some(n) && n == unless }
+            if !there { append_at(doc.root(), ["result", list.clone()], item, mut changed) }
+        }
+    }
+    if changed.is_empty() { move line } else { std.bytes.of_str(changed) }
+}
+
+pub fn Proxy.from_upstream(mut p: Proxy, move line: Vec<u8>) needs { std.sys.Host, Kernel32 } {
+    match move read_answer(line) {
+        .Blank => (),
+        .Other => push_line(mut p.to_client, line),
+        .Own { id, reply } => p.own_answered(id, move reply),
+        .Response { key, failed } => match move p.tracked.remove(key) {
+            .Some(t) => p.answered(move t, failed, move line),
+            .None => push_line(mut p.to_client, line),
+        },
+    }
+}
+
+/// Handles the answer to one of the proxy's own calls. One that came too late has no taker.
+priv fn Proxy.own_answered(mut p: Proxy, id: str, move reply: Reply) needs { std.sys.Host, Kernel32 } {
+    if p.checks.find_index({ c => c.ask == id }) is .Some(i) {
+        if p.checks.try_remove(i) is .Some(c) { p.check_answered(move c, reply) }
+    } else if p.playtests.find_index({ t => t.ask == id }) is .Some(i) {
+        if p.playtests.try_remove(i) is .Some(t) { p.playtest_answered(move t, move reply) }
+    }
+}
+
+priv fn Proxy.answered(mut p: Proxy, move t: Tracked, failed: bool, move line: Vec<u8>) needs { std.sys.Host, Kernel32 } {
+    // The queue file is slow next to the messages already waiting to go out.
+    p.flush()
+    match move t {
+        .ToolsList => { line = with_result_item(move line, "tools", PLAYTEST_SCHEMA, "playtest") },
+        .Edit { studio, id } => p.finish_edit(studio, id, !failed),
+        .Op { studio, id } => p.finish_op(studio, id),
+        .PlayStart { studio, subagent, edits } => {
+            if subagent {
+                p.start_check(studio, .First, false, CHECK_MS, Then.Answer { line, forget: true })
+                return
+            }
+            if failed {
+                p.end_hold(studio, true)
+            } else {
+                // A lease lost meanwhile is somebody else's to manage.
+                let _ = p.q.mark_play_active(studio)
+                if recent_edits_notice(edits) is .Some(notice) {
+                    let item = "{\"type\":\"text\",\"text\":${json_str(notice)}}"
+                    line = with_result_item(move line, "content", item, "")
+                }
+            }
+        },
+        .PlayStop { studio } => {
+            if failed {
+                p.start_check(studio, .First, false, CHECK_MS, Then.Answer { line, forget: false })
+                return
+            }
+            p.end_hold(studio, true)
+        },
+    }
+    push_line(mut p.to_client, line)
+}
+
+// The loop
+
+/// Does everything that is due and returns when to look again.
+priv fn Proxy.run_due(mut p: Proxy) -> u64 needs { std.sys.Host, Kernel32 } {
+    if p.is_quiet() { p.beat_due = 0; return NEVER }
+    let now = std.sys.Clock.now()
+    while p.checks.find_index({ c => c.due <= now }) is .Some(i) {
+        let .Some(c) = p.checks.try_remove(i) else { break }
+        let tool = if c.stage == .Stopping { "start_stop_play" } else { "get_studio_state" }
+        p.check_answered(move c, Reply.failed("internal call to '$tool' timed out"))
+    }
+    while p.playtests.find_index({ t => t.due <= now }) is .Some(i) {
+        let .Some(t) = p.playtests.try_remove(i) else { break }
+        let reply = if t.ask.is_empty() { Reply { ok: true, text: "" } } else { Reply.failed("internal call timed out") }
+        p.playtest_answered(move t, move reply)
+    }
+    let i: u64 = 0
+    while i < p.calls.len() {
+        if p.calls[i].due > now { i += 1; continue }
+        let .Some(call) = p.calls.try_remove(i) else { break }
+        if p.attempt(mut call) {
+            p.calls.insert(i, move call) ?? ()
+            i += 1
+        }
+    }
+    p.beat(now)
+    let next = if p.beat_due == 0 { NEVER } else { p.beat_due }
+    for c in p.checks { next = std.num.min(next, c.due) }
+    for t in p.playtests { next = std.num.min(next, t.due) }
+    for c in p.calls { next = std.num.min(next, c.due) }
+    next
+}
+
+priv fn Proxy.is_quiet(p: Proxy) -> bool {
+    p.calls.is_empty() && p.tracked.is_empty() && p.checks.is_empty() && p.playtests.is_empty() && p.held.is_empty()
+}
+
+/// Keeps running work alive in the queue, and gives up a manual Play session that sits idle while
+/// others wait.
+priv fn Proxy.beat(mut p: Proxy, now: u64) needs { std.sys.Host } {
+    let period = std.num.clamp(p.q.cfg.idle_hold_ms / 4, 50, 2_000) * MS
+    if p.is_quiet() { p.beat_due = 0; return }
+    if p.beat_due == 0 { p.beat_due = now + period }
+    if now < p.beat_due { return }
+    p.beat_due = now + period
+    let working: Vec<str> = [t.studio.clone() for t in p.playtests]
+    for t in p.tracked.values_view() {
+        match t {
+            .Edit { studio, .. } | .Op { studio, .. } | .PlayStart { studio, subagent: true, .. } => working.push(studio.clone()),
+            .PlayStart { .. } | .PlayStop { .. } | .ToolsList => (),
+        }
+    }
+    working.sort()
+    working.dedup()
+    for studio in working {
+        p.q.heartbeat(studio) catch { e => log_io("could not send a heartbeat", e) }
+    }
+    for studio in p.held.clone() {
+        let evicting = p.checks.any { c => c.studio == studio && c.then is .EvictIdle }
+        if !evicting && p.q.should_evict_idle(studio) { p.start_check(studio, .Stopping, true, CHECK_MS, Then.EvictIdle) }
+    }
+}
+
+/// Waits for the next event until `due`.
+priv fn next_event(events: std.sync.Channel<Event>, due: u64) -> Option<Event> needs { std.sys.Host } {
+    if due == NEVER { return .Some(events.recv() ?? Event.UpstreamEnd) }
+    let now = std.sys.Clock.now()
+    if due <= now { return events.try_recv().ok() }
+    events.recv_timeout(due - now).ok()
+}
+
+/// Serves until either side ends and returns the exit code.
+pub fn Proxy.serve(mut p: Proxy, events: std.sync.Channel<Event>) -> u32 needs { std.sys.Host, Kernel32 } {
+    loop {
+        let due = p.run_due()
+        p.flush()
+        let event = next_event(events, due)
+        while event is .Some(_) {
+            let .Some(e) = move event else { break }
+            match move e {
+                .Client(line) => p.from_client(move line),
+                .Upstream(line) => p.from_upstream(move line),
+                .ClientEnd => { p.shut_down(events); return 0 },
+                .UpstreamEnd => {
+                    p.flush()
+                    let code = p.up.exit_within(2_000) ?? 1
+                    p.leave()
+                    return code
+                },
+            }
+            if p.to_client.len() + p.to_upstream.len() > FLUSH_BYTES { break }
+            event = events.try_recv().ok()
+        }
+    }
+}
+
+/// Stops Play wherever this proxy still holds it, so that the next agent finds Studio usable.
+priv fn Proxy.shut_down(mut p: Proxy, events: std.sync.Channel<Event>) needs { std.sys.Host, Kernel32 } {
+    p.calls.clear()
+    p.playtests.clear()
+    p.checks.clear()
+    for studio in p.held.clone() {
+        if p.q.touch_holder(studio) { p.start_check(studio, .Stopping, true, SHUTDOWN_CHECK_MS, Then.Exit) }
+    }
+    while !p.checks.is_empty() {
+        let due = p.run_due()
+        p.flush()
+        match move next_event(events, due) {
+            .Some(.Upstream(line)) => p.from_upstream(move line),
+            .Some(.UpstreamEnd) => { break },
+            .Some(.Client(_) | .ClientEnd) | .None => (),
+        }
+    }
+    p.flush()
+    p.leave()
+    p.up.kill()
+}
+
+priv fn Proxy.leave(p: Proxy) needs { std.sys.Host } {
+    p.q.clean_up_on_exit(p.held) catch { e => log_io("could not clean up the queue", e) }
+}
+
+/// Cuts a byte stream into lines without their line ends.
+pub struct Lines { priv buf: std.bytes.Bytes = std.bytes.Bytes.new(), priv seen: u64 = 0 }
+
+/// Takes the complete lines out of what was read since the last call.
+pub fn Lines.take(mut l: Lines) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    let size = l.buf.len()
+    loop (from: u64 = l.seen) {
+        let at = std.bytes.find_byte(l.buf.view_of(), from, size, '\n')
+        if at == size { break }
+        out.push(trim_return(l.buf.view_of()[start..at]))
+        start = at + 1
+        continue(start)
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(l.buf.view_of()[start..size])
+        l.buf = move rest
+    }
+    l.seen = l.buf.len()
+    out
+}
+
+priv fn trim_return(line: [u8]) -> Vec<u8> {
+    let keep = if line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+    let out = std.bytes.Bytes.with_capacity(keep)
+    out.push_bytes(line[0u64..keep])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads the client until it closes stdin.
+pub fn read_client(events: std.sync.Channel<Event>) needs { std.sys.Stdio } {
+    let lines = Lines {}
+    while (std.sys.Stdio.read_in(mut lines.buf) ?? 0) > 0 {
+        for line in move lines.take() { let _ = events.send(Event.Client(move line)) }
+    }
+    if lines.buf.len() > 0 { let _ = events.send(Event.Client(trim_return(lines.buf.view_of()))) }
+    let _ = events.send(Event.ClientEnd)
+}
+
+/// Reads the upstream until it closes its output.
+pub fn read_upstream(up: Upstream, events: std.sync.Channel<Event>) needs { Kernel32 } {
+    let lines = Lines {}
+    let chunk = Vec.filled(65_536u64, 0u8)
+    while up.read(mut lines.buf, mut chunk) {
+        for line in move lines.take() { let _ = events.send(Event.Upstream(move line)) }
+    }
+    if lines.buf.len() > 0 { let _ = events.send(Event.Upstream(trim_return(lines.buf.view_of()))) }
+    let _ = events.send(Event.UpstreamEnd)
+}
+
+test "lines are cut across reads" {
+    let l = Lines {}
+    l.buf.push_str("ab")
+    assert l.take().is_empty()
+    l.buf.push_str("c\r\nde\nf")
+    let got = l.take()
+    assert got.len() == 2
+    assert got[0] == std.bytes.of_str("abc")
+    assert got[1] == std.bytes.of_str("de")
+    l.buf.push_str("g\n")
+    assert l.take()[0] == std.bytes.of_str("fg")
+}
+
+test "the playtest tool is added to tools/list once" {
+    let line = r#"{"id":1,"result":{"tools":[{"name":"a"}],"next":null}}"#
+    let once = with_result_item(std.bytes.of_str(line), "tools", r#"{"name":"playtest"}"#, "playtest")
+    assert once == std.bytes.of_str(r#"{"id":1,"result":{"tools":[{"name":"a"},{"name":"playtest"}],"next":null}}"#)
+    let twice = with_result_item(once.clone(), "tools", r#"{"name":"playtest"}"#, "playtest")
+    assert twice == once
+}

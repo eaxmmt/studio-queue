@@ -1,27 +1,88 @@
+/// Entry point of the Blood port. It only proxies; `status`, `watch`, `clear` and `doctor` stay in
+/// the Rust CLI, which reads the same state files.
 namespace studio_queue
+
+priv const VERSION: str = "0.1.0"
+
+/// `STUDIO_QUEUE_CHILD_ARGS`: a JSON array of strings, or words.
+priv fn child_args() -> Vec<str> needs { std.sys.Env } {
+    let raw = env_text("STUDIO_QUEUE_CHILD_ARGS") ?? ""
+    try { std.json.decode<Vec<str>>(raw)? } catch {
+        std.json.Bad { .. } => [word.clone() for word in raw.split(" ") if !word.is_empty()],
+    }
+}
+
+/// The newest installed `StudioMCP.exe`, or `""`.
+priv fn newest_studio_mcp(versions: str) -> str needs { std.sys.Fs } {
+    let best = ""
+    let best_ns = std.i64.MIN
+    let entries = try { std.sys.Fs.list(versions)? } catch { std.sys.IoError { .. } => { return best } }
+    for entry in entries {
+        let path = "$versions/${entry.name}/StudioMCP.exe"
+        let .Ok(stat) = (try std.sys.Fs.stat(path)) else { continue }
+        if stat.modified.ns > best_ns {
+            best_ns = stat.modified.ns
+            best = move path
+        }
+    }
+    best
+}
+
+priv fn upstream_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    if env_text("STUDIO_QUEUE_CHILD_CMD") is .Some(program) {
+        let cmd = std.sys.command(program)
+        cmd.args = child_args()
+        return cmd
+    }
+    if env_text("STUDIO_LOCK_CHILD") is .Some(script) {
+        let cmd = std.sys.command("node")
+        cmd.args = [script]
+        return cmd
+    }
+    let root = "${env_text("LOCALAPPDATA") ?? ""}\\Roblox"
+    if !(std.sys.Fs.exists("$root\\mcp.bat") ?? false) {
+        let found = newest_studio_mcp("$root\\Versions")
+        if !found.is_empty() { return std.sys.command(found) }
+    }
+    let cmd = std.sys.command("cmd.exe")
+    cmd.args = ["/d", "/c", ".\\mcp.bat"]
+    cmd.cwd = root
+    cmd
+}
+
+priv fn serve() -> u32 needs { std.sys.Host, Kernel32, std.tasks.Tasks } {
+    let pid = std.sys.Process.pid()
+    let owner = env_text("STUDIO_QUEUE_OWNER") ?? "$pid"
+    let up = Upstream.spawn(upstream_command()) catch {
+        e => {
+            std.sys.Stdio.eprintln("[studio-queue] proxy error: $e")
+            return 1
+        }
+    }
+    let observer = (std.sys.Env.var("STUDIO_QUEUE_OBSERVER") ?? "") == "1"
+    let proxy = Proxy.new(Queue { cfg: Config.from_env(), owner, pid }, up, observer)
+    let events = std.sync.Channel.unbounded<Event>()
+    scope {
+        let client = fork { read_client(events) }
+        let upstream = fork { read_upstream(up, events) }
+        // The readers may sit in a read that never ends, so leave without joining them.
+        std.sys.Process.exit(std.num.min(proxy.serve(events), 255).to_u8())
+        std.tasks.Task.join_ok(move client)
+        std.tasks.Task.join_ok(move upstream)
+    }
+    std.sync.Channel.release(move events)
+    0
+}
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { Kernel32, std.tasks.PoolTasks } {
-        let cmd = std.sys.command(std.sys.Env.var("STUDIO_QUEUE_CHILD_CMD") ?? "")
-        cmd.args.push("--upstream")
-        let up = Upstream.spawn(cmd) catch { std.sys.IoError { .. } => { return 1 } }
-        scope {
-            let pump = fork {
-                let buf = std.bytes.Bytes.new()
-                let chunk = Vec.filled(65536u64, 0u8)
-                while up.read(mut buf, mut chunk) {
-                    let _ = try std.sys.Stdio.write_out(buf.view_of())
-                    buf.clear()
-                }
-            }
-            let buf = std.bytes.Bytes.new()
-            while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {
-                let _ = up.write(buf.view_of())
-                buf.clear()
-            }
-            std.sys.Process.exit(0)
-            std.tasks.Task.join_ok(move pump)
+        let mode = std.sys.Env.arg(1) ?? "proxy"
+        if mode == "proxy" { return serve().to_u8() }
+        if mode == "--version" || mode == "-V" {
+            std.sys.Stdio.write_out("studio-queue-blood $VERSION\n") ?? ()
+            return 0
         }
-        0
+        std.sys.Stdio.eprintln("usage: studio-queue-blood [proxy | --version]\nstatus, watch, clear and doctor are in the Rust studio-queue, which shares this queue.")
+        2
     }
 }
