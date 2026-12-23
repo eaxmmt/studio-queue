@@ -18,7 +18,8 @@ async fn main() -> ExitCode {
         None | Some("proxy") => {
             let config = QueueConfig::from_env();
             match run_proxy(config).await {
-                Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+                // Returning would wait for tokio's blocked stdin read, which only ends with the client.
+                Ok(code) => std::process::exit(code.clamp(0, 255)),
                 Err(err) => {
                     eprintln!("[studio-queue] proxy error: {err}");
                     ExitCode::from(1)

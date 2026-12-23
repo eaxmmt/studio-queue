@@ -115,8 +115,36 @@ fn format_studio_state(in_play: bool, format: &str) -> String {
     }
 }
 
+/// Presses Ctrl-C in the console of process `pid`.
+#[cfg(windows)]
+fn send_ctrl_c(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FreeConsole() -> i32;
+        fn AttachConsole(pid: u32) -> i32;
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    unsafe {
+        FreeConsole();
+        AttachConsole(pid) != 0
+            && SetConsoleCtrlHandler(std::ptr::null(), 1) != 0
+            && GenerateConsoleCtrlEvent(0, 0) != 0
+            && {
+                // The console delivers the event while its sender is still attached.
+                thread::sleep(Duration::from_millis(300));
+                true
+            }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|a| a == "--ctrl-c") {
+        let pid = args[2].parse().expect("process id");
+        std::process::exit(i32::from(!send_ctrl_c(pid)));
+    }
     if std::env::var_os("MOCK_SERVE").is_none() && !args.iter().any(|a| a == "--serve") {
         return;
     }

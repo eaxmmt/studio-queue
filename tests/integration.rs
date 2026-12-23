@@ -91,6 +91,15 @@ struct ProxyAgent {
 
 impl ProxyAgent {
     fn spawn(state_dir: &Path, owner: &str, extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_with(state_dir, owner, extra_env, |_| {})
+    }
+
+    fn spawn_with(
+        state_dir: &Path,
+        owner: &str,
+        extra_env: &[(&str, &str)],
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         // Lets another implementation of the proxy, such as the one in `blood/`, run these scenarios.
         let proxy_bin = std::env::var("STUDIO_QUEUE_TEST_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_studio-queue").to_string());
@@ -108,6 +117,7 @@ impl ProxyAgent {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        configure(&mut cmd);
 
         let mut child = cmd.spawn().expect("spawn studio-queue");
         let stdin = child.stdin.take().unwrap();
@@ -1634,4 +1644,53 @@ fn subagent_holds_play_until_edit_is_verified() {
         &agent.recv_timeout(Duration::from_secs(5)).unwrap()
     ));
     assert!(queue.inspect("s").unwrap().holder.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_play_and_releases_lock() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+    }
+    // Some shells make their children ignore Ctrl-C, which the proxy would inherit.
+    unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) };
+
+    let dir = temp_dir("ctrl-c");
+    let log = dir.join("calls.log");
+    let log_str = log.to_string_lossy().to_string();
+    let mut a = ProxyAgent::spawn_with(&dir, "agent-A", &[("MOCK_LOG_FILE", &log_str)], |cmd| {
+        // Its own console, so that Ctrl-C reaches the proxy and not this test.
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    });
+    let started = a.call_tool(
+        1,
+        "start_stop_play",
+        json!({"is_start": true, "studio_id": "s1"}),
+    );
+    assert!(!response_is_error(&started));
+
+    let sent = Command::new(find_mock_studio_bin())
+        .args(["--ctrl-c", &a.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "could not send Ctrl-C");
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = a.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "proxy ignored Ctrl-C");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+
+    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
+    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(fs::read_to_string(&log)
+        .unwrap()
+        .contains("\"is_start\":false"));
+    let _ = fs::remove_dir_all(&dir);
 }
