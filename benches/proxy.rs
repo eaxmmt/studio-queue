@@ -6,6 +6,7 @@
 //!
 //!   cargo bench --bench proxy
 //!   cargo bench --bench proxy -- --proxy <other-binary> --label other [--json]
+//!   cargo bench --bench proxy -- --only latency,handoff
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -33,11 +34,19 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_studio-queue")));
     let label = opt("--label").unwrap_or_else(|| "rust".into());
 
+    let only = opt("--only");
+    let wants = |section: &str| {
+        only.as_ref()
+            .is_none_or(|o| o.split(',').any(|s| s == section))
+    };
+
     let mut out = Report::default();
     let size = std::fs::metadata(&proxy).map_or(0, |m| m.len());
     out.add("binary_size_mb", size as f64 / 1048576.0);
-    latency(None, &mut out);
-    latency(Some(&proxy), &mut out);
+    if wants("latency") {
+        latency(None, &mut out);
+        latency(Some(&proxy), &mut out);
+    }
     startup(&proxy, &mut out);
     handoff(&proxy, &mut out);
     contention(&proxy, &mut out);
