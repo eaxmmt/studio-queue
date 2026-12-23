@@ -5,7 +5,7 @@
 /// Mirrors `src/proxy.rs`.
 namespace studio_queue
 
-pub enum Event { Client(Vec<u8>), Upstream(Vec<u8>), ClientEnd, UpstreamEnd }
+pub enum Event { Client(Vec<u8>), Upstream(Vec<u8>), Wake, ClientEnd, UpstreamEnd }
 
 priv const MS: u64 = 1_000_000
 priv const NEVER: u64 = 0xffff_ffff_ffff_ffff
@@ -121,22 +121,22 @@ priv fn Proxy.ask(mut p: Proxy, tool: str, args: str) -> str {
 
 priv fn Proxy.forget_held(mut p: Proxy, studio: str) { p.held.retain { s => s != studio } }
 
-priv fn log_io(what: str, e: std.sys.IoError) needs { std.sys.Host } {
+priv fn log_io(what: str, e: std.sys.IoError) needs { std.sys.Host, Kernel32 } {
     std.sys.Stdio.eprintln("[studio-queue] $what: $e")
 }
 
-priv fn Proxy.end_hold(mut p: Proxy, studio: str, stopped: bool) needs { std.sys.Host } {
+priv fn Proxy.end_hold(mut p: Proxy, studio: str, stopped: bool) needs { std.sys.Host, Kernel32 } {
     p.q.end_hold(studio, stopped) catch { e => log_io("could not end the Play lease", e) }
     if stopped { p.forget_held(studio) }
 }
 
 // Checks
 
-priv fn Proxy.start_check(mut p: Proxy, studio: str, stage: Probe, may_stop: bool, timeout_ms: u64, move then: Then) needs { std.sys.Host } {
+priv fn Proxy.start_check(mut p: Proxy, studio: str, stage: Probe, may_stop: bool, timeout_ms: u64, move then: Then) needs { std.sys.Host, Kernel32 } {
     p.ask_check(Check { studio: studio.clone(), stage, may_stop, timeout_ms, then })
 }
 
-priv fn Proxy.ask_check(mut p: Proxy, move c: Check) needs { std.sys.Host } {
+priv fn Proxy.ask_check(mut p: Proxy, move c: Check) needs { std.sys.Host, Kernel32 } {
     let id = if c.studio == "default" { "" } else { "\"studio_id\":${json_str(c.studio)}" }
     let timeout_ms = c.timeout_ms
     if c.stage == .Stopping {
@@ -199,7 +199,7 @@ priv fn Proxy.check_done(mut p: Proxy, move c: Check, stopped: bool) needs { std
 
 // Playtests
 
-priv fn Proxy.end_playtest(mut p: Proxy, move t: Playtest, stopped: bool, result: str) needs { std.sys.Host } {
+priv fn Proxy.end_playtest(mut p: Proxy, move t: Playtest, stopped: bool, result: str) needs { std.sys.Host, Kernel32 } {
     p.end_hold(t.studio, stopped)
     if !t.cancelled { p.respond(t.key, result) }
     p.unpark(t.studio)
@@ -255,7 +255,7 @@ priv fn Proxy.refuse(mut p: Proxy, c: Call, why: str) {
 }
 
 /// Gives up on a call, keeping its place in line for a retry.
-priv fn Proxy.time_out(mut p: Proxy, c: Call, why: str) needs { std.sys.Host } {
+priv fn Proxy.time_out(mut p: Proxy, c: Call, why: str) needs { std.sys.Host, Kernel32 } {
     p.q.mark_timed_out(c.studio) catch { e => log_io("could not keep the place in line", e) }
     p.refuse(c, why)
 }
@@ -319,7 +319,7 @@ priv fn Proxy.start(mut p: Proxy, c: Call, id: str, move edits: Vec<EditRecord>)
     push_line(mut p.to_upstream, c.line)
 }
 
-priv fn Proxy.wait_for_edits(mut p: Proxy, mut c: Call, now: u64, remaining_ms: u64, active: bool) -> bool needs { std.sys.Host } {
+priv fn Proxy.wait_for_edits(mut p: Proxy, mut c: Call, now: u64, remaining_ms: u64, active: bool) -> bool needs { std.sys.Host, Kernel32 } {
     let since = c.settling_since ?? now
     c.settling_since = .Some(since)
     let end = if active { std.num.min(c.deadline, since + p.q.cfg.max_edit_wait_ms * MS) } else { c.deadline }
@@ -337,7 +337,7 @@ priv fn Proxy.wait_for_edits(mut p: Proxy, mut c: Call, now: u64, remaining_ms: 
     true
 }
 
-priv fn Proxy.wait_in_line(mut p: Proxy, mut c: Call, now: u64, b: Busy) -> bool needs { std.sys.Host } {
+priv fn Proxy.wait_in_line(mut p: Proxy, mut c: Call, now: u64, b: Busy) -> bool needs { std.sys.Host, Kernel32 } {
     let late = now >= c.deadline
     if b.holder is .Some(h) && (b.recover || b.force_stop || b.probe) && !(late && c.check_failed) {
         c.due = NEVER
@@ -438,11 +438,11 @@ priv fn Proxy.cancel(mut p: Proxy, key: str) -> bool needs { std.sys.Host, Kerne
     true
 }
 
-priv fn Proxy.finish_edit(p: Proxy, studio: str, id: str, recorded: bool) needs { std.sys.Host } {
+priv fn Proxy.finish_edit(p: Proxy, studio: str, id: str, recorded: bool) needs { std.sys.Host, Kernel32 } {
     p.q.end_edit(studio, id, recorded) catch { e => log_io("could not end the edit", e) }
 }
 
-priv fn Proxy.finish_op(p: Proxy, studio: str, id: str) needs { std.sys.Host } {
+priv fn Proxy.finish_op(p: Proxy, studio: str, id: str) needs { std.sys.Host, Kernel32 } {
     p.q.end_op(studio, id) catch { e => log_io("could not end the operation", e) }
 }
 
@@ -592,7 +592,7 @@ priv fn Proxy.is_quiet(p: Proxy) -> bool {
 
 /// Keeps running work alive in the queue, and gives up a manual Play session that sits idle while
 /// others wait.
-priv fn Proxy.beat(mut p: Proxy, now: u64) needs { std.sys.Host } {
+priv fn Proxy.beat(mut p: Proxy, now: u64) needs { std.sys.Host, Kernel32 } {
     let period = std.num.clamp(p.q.cfg.idle_hold_ms / 4, 50, 2_000) * MS
     if p.is_quiet() { p.beat_due = 0; return }
     if p.beat_due == 0 { p.beat_due = now + period }
@@ -616,8 +616,13 @@ priv fn Proxy.beat(mut p: Proxy, now: u64) needs { std.sys.Host } {
     }
 }
 
+/// Lets every call in line try again now. Calls that wait for a check keep waiting.
+priv fn Proxy.retry_waiting(mut p: Proxy) {
+    for c in mut p.calls { if c.due != NEVER { c.due = 0 } }
+}
+
 /// Waits for the next event until `due`.
-priv fn next_event(events: std.sync.Channel<Event>, due: u64) -> Option<Event> needs { std.sys.Host } {
+priv fn next_event(events: std.sync.Channel<Event>, due: u64) -> Option<Event> needs { std.sys.Host, Kernel32 } {
     if due == NEVER { return .Some(events.recv() ?? Event.UpstreamEnd) }
     let now = std.sys.Clock.now()
     if due <= now { return events.try_recv().ok() }
@@ -635,6 +640,7 @@ pub fn Proxy.serve(mut p: Proxy, events: std.sync.Channel<Event>) -> u32 needs {
             match move e {
                 .Client(line) => p.from_client(move line),
                 .Upstream(line) => p.from_upstream(move line),
+                .Wake => p.retry_waiting(),
                 .ClientEnd => { p.shut_down(events); return 0 },
                 .UpstreamEnd => {
                     p.flush()
@@ -663,7 +669,7 @@ priv fn Proxy.shut_down(mut p: Proxy, events: std.sync.Channel<Event>) needs { s
         match move next_event(events, due) {
             .Some(.Upstream(line)) => p.from_upstream(move line),
             .Some(.UpstreamEnd) => { break },
-            .Some(.Client(_) | .ClientEnd) | .None => (),
+            .Some(.Client(_) | .Wake | .ClientEnd) | .None => (),
         }
     }
     p.flush()
@@ -671,7 +677,7 @@ priv fn Proxy.shut_down(mut p: Proxy, events: std.sync.Channel<Event>) needs { s
     p.up.kill()
 }
 
-priv fn Proxy.leave(p: Proxy) needs { std.sys.Host } {
+priv fn Proxy.leave(p: Proxy) needs { std.sys.Host, Kernel32 } {
     p.q.clean_up_on_exit(p.held) catch { e => log_io("could not clean up the queue", e) }
 }
 
@@ -725,6 +731,11 @@ pub fn read_upstream(up: Upstream, events: std.sync.Channel<Event>) needs { Kern
     }
     if lines.buf.len() > 0 { let _ = events.send(Event.Upstream(trim_return(lines.buf.view_of()))) }
     let _ = events.send(Event.UpstreamEnd)
+}
+
+/// Passes on wake signals, so that a freed place is taken at once instead of at the next poll.
+pub fn read_wakes(signal: WakeSignal, events: std.sync.Channel<Event>) needs { Kernel32 } {
+    while signal.wait() { let _ = events.send(Event.Wake) }
 }
 
 test "lines are cut across reads" {

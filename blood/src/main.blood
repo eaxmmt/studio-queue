@@ -61,14 +61,17 @@ priv fn serve() -> u32 needs { std.sys.Host, Kernel32, std.tasks.Tasks } {
     }
     let observer = (std.sys.Env.var("STUDIO_QUEUE_OBSERVER") ?? "") == "1"
     let proxy = Proxy.new(Queue { cfg: Config.from_env(), owner, pid }, up, observer)
+    let signal = WakeSignal.new(pid)
     let events = std.sync.Channel.unbounded<Event>()
     scope {
         let client = fork { read_client(events) }
         let upstream = fork { read_upstream(up, events) }
+        let wakes = fork { read_wakes(signal, events) }
         // The readers may sit in a read that never ends, so leave without joining them.
         std.sys.Process.exit(std.num.min(proxy.serve(events), 255).to_u8())
         std.tasks.Task.join_ok(move client)
         std.tasks.Task.join_ok(move upstream)
+        std.tasks.Task.join_ok(move wakes)
     }
     std.sync.Channel.release(move events)
     0

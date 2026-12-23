@@ -42,6 +42,9 @@ pub shareable extern service Kernel32 {
     priv fn terminate_process(process: Option<WinPtr>, code: u32) -> i32 = "TerminateProcess";
     priv fn read_file(handle: Option<WinPtr>, @ptr mut buf: [u8], len: u32, mut got: u32, overlapped: Option<WinPtr>) -> i32 = "ReadFile";
     priv fn write_file(handle: Option<WinPtr>, @ptr buf: [u8], len: u32, mut put: u32, overlapped: Option<WinPtr>) -> i32 = "WriteFile";
+    priv fn create_event(attrs: Option<WinPtr>, manual_reset: i32, signalled: i32, @ptr name: [u16]) -> u64 = "CreateEventW";
+    priv fn open_event(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW";
+    priv fn set_event(event: u64) -> i32 = "SetEvent";
 }
 
 priv const HANDLE_FLAG_INHERIT: u32 = 1
@@ -149,4 +152,33 @@ pub fn Upstream.exit_within(u: Upstream, timeout_ms: u32) -> Option<u32> needs {
 pub fn Upstream.kill(u: Upstream) needs { Kernel32 } {
     let _ = Kernel32.terminate_process(ptr_of(u.process), 1)
     let _ = u.exit_within(2000)
+}
+
+priv const EVENT_MODIFY_STATE: u32 = 2
+priv const WAIT_FOREVER: u32 = 0xFFFF_FFFF
+
+priv fn wake_name(pid: u32) -> Vec<u16> { std.sys.utf8_to_utf16_nul("Local\\studio-queue-wake-$pid") }
+
+/// How other proxies tell this one that a place it waits for may be free.
+@derive(Copy)
+pub struct WakeSignal { priv event: u64 }
+
+/// The signal that [[wake_proxy]] raises for process `pid`.
+pub fn WakeSignal.new(pid: u32) -> WakeSignal needs { Kernel32 } {
+    let name = wake_name(pid)
+    WakeSignal { event: Kernel32.create_event(.None, 0, 0, name.view_of()) }
+}
+
+/// Blocks until the signal is raised, which may have happened already. `false` if it is broken.
+pub fn WakeSignal.wait(w: WakeSignal) -> bool needs { Kernel32 } {
+    w.event != 0 && Kernel32.wait_for_single_object(w.event, WAIT_FOREVER) == WAIT_OBJECT_0
+}
+
+/// Wakes the proxy with process id `pid`; one without a signal just keeps polling.
+pub fn wake_proxy(pid: u32) needs { Kernel32 } {
+    let name = wake_name(pid)
+    let event = Kernel32.open_event(EVENT_MODIFY_STATE, 0, name.view_of())
+    if event == 0 { return }
+    let _ = Kernel32.set_event(event)
+    close_all([event])
 }

@@ -230,9 +230,15 @@ priv fn replace_file(path: str, tmp: str, bytes: [u8])
 
 priv fn Queue.mine(q: Queue, owner: str, pid: u32) -> bool { pid == q.pid && owner == q.owner }
 
+/// Whether somebody still waiting may now get their turn.
+priv fn frees_a_place(before: QueueState, after: QueueState) -> bool {
+    (before.holder.is_some() && after.holder.is_none()) || after.active_edits.len() < before.active_edits.len() ||
+        after.active_ops.len() < before.active_ops.len() || after.waiters.len() < before.waiters.len()
+}
+
 /// Runs `f` on the pruned state of `studio` under its file lock, saving the state if it changed.
 priv fn Queue.update<R>(q: Queue, studio: str, f: |mut QueueState, u64| -> R from { f }) -> R
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(q.cfg.dir)?
     let base = "${q.cfg.dir}/${sanitize_studio_id(studio)}"
@@ -253,6 +259,9 @@ priv fn Queue.update<R>(q: Queue, studio: str, f: |mut QueueState, u64| -> R fro
     let result = f(mut state, now)
     if raw.is_empty() || state != before {
         replace_file(path, "$path.tmp.${q.pid}", std.json.encode_pretty(state))?
+        if frees_a_place(before, state) {
+            for w in state.waiters { if w.timed_out_at_ms.is_none() { wake_proxy(w.pid) } }
+        }
     }
     result
 }
@@ -411,7 +420,7 @@ priv fn Queue.acquire_play_in(q: Queue, mut s: QueueState, now: u64, kind: HoldK
 }
 
 pub fn Queue.acquire_play(q: Queue, studio: str, kind: HoldKind, tool: str, wait_for_settle: bool) -> Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, now => q.acquire_play_in(mut s, now, kind, tool, wait_for_settle) }?
 }
@@ -431,7 +440,7 @@ priv fn Queue.begin_op_in(q: Queue, mut s: QueueState, now: u64, id: str, tool: 
 /// Admits a call that must not overlap another agent's Play session, and registers it so that no
 /// Play session starts before [[Queue.end_op]].
 pub fn Queue.begin_op(mut q: Queue, studio: str, tool: str) -> Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     let id = "${q.owner}-${q.pid}-op-${q.next_id}"
     q.next_id += 1
@@ -441,7 +450,7 @@ pub fn Queue.begin_op(mut q: Queue, studio: str, tool: str) -> Outcome
 priv fn drop_op(mut s: QueueState, id: str) { s.active_ops.retain { o => o.id != id } }
 
 pub fn Queue.end_op(q: Queue, studio: str, id: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, _ => drop_op(mut s, id) }?
 }
@@ -481,7 +490,7 @@ priv fn Queue.begin_edit_in(q: Queue, mut s: QueueState, now: u64, id: str, tool
 }
 
 pub fn Queue.begin_edit(mut q: Queue, studio: str, tool: str, target: str, scope: EditScope) -> Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     let id = "${q.owner}-${q.pid}-${q.next_id}"
     q.next_id += 1
@@ -500,7 +509,7 @@ priv fn end_edit_in(mut s: QueueState, now: u64, id: str, recorded: bool) {
 
 /// Ends an edit; a `recorded` one makes other agents' next Play start settle first.
 pub fn Queue.end_edit(q: Queue, studio: str, id: str, recorded: bool)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, now => end_edit_in(mut s, now, id, recorded) }?
 }
@@ -516,12 +525,12 @@ priv fn Queue.stop_play_in(q: Queue, mut s: QueueState, now: u64, tool: str) -> 
 
 /// Stopping Play is allowed at once unless another agent holds the session.
 pub fn Queue.stop_play(q: Queue, studio: str, tool: str) -> Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, now => q.stop_play_in(mut s, now, tool) }?
 }
 
-pub fn Queue.touch_holder(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn Queue.touch_holder(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } {
     q.update(studio) { mut s, now => q.touch(mut s, now) } ?? false
 }
 
@@ -531,7 +540,7 @@ priv fn Queue.mark_active_in(q: Queue, mut s: QueueState, now: u64) -> bool {
     true
 }
 
-pub fn Queue.mark_play_active(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn Queue.mark_play_active(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } {
     q.update(studio) { mut s, now => q.mark_active_in(mut s, now) } ?? false
 }
 
@@ -548,7 +557,7 @@ priv fn Queue.settle_holder(q: Queue, mut s: QueueState, stopped: bool) {
 /// Ends this proxy's lease: freed when Studio is known to be in Edit mode, and otherwise kept for
 /// the next agent to recover.
 pub fn Queue.end_hold(q: Queue, studio: str, stopped: bool)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, _ => q.settle_holder(mut s, stopped) }?
 }
@@ -560,7 +569,7 @@ priv fn clear_matching(mut s: QueueState, owner: str, since_ms: u64) {
 
 /// Frees a lease that was verified stopped, unless a different one has replaced it.
 pub fn Queue.clear_if_matches(q: Queue, studio: str, owner: str, since_ms: u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, _ => clear_matching(mut s, owner, since_ms) }?
 }
@@ -570,13 +579,13 @@ priv fn Queue.time_out_in(q: Queue, mut s: QueueState, now: u64) {
 }
 
 pub fn Queue.mark_timed_out(q: Queue, studio: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, now => q.time_out_in(mut s, now) }?
 }
 
 pub fn Queue.remove_waiter(q: Queue, studio: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, _ => q.leave_line(mut s) }?
 }
@@ -589,7 +598,7 @@ priv fn Queue.heartbeat_in(q: Queue, mut s: QueueState, now: u64) {
 
 /// Keeps this proxy's running edits, operations and lease from going stale.
 pub fn Queue.heartbeat(q: Queue, studio: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     q.update(studio) { mut s, now => q.heartbeat_in(mut s, now) }?
 }
@@ -601,7 +610,7 @@ priv fn Queue.is_idle_in(q: Queue, s: QueueState, now: u64) -> bool {
 }
 
 /// Whether this proxy sits idle in manual Play while another agent waits.
-pub fn Queue.should_evict_idle(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn Queue.should_evict_idle(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } {
     q.update(studio) { mut s, now => q.is_idle_in(s, now) } ?? false
 }
 
@@ -615,7 +624,7 @@ priv fn Queue.leave_in(q: Queue, mut s: QueueState, stopped: bool) {
 /// Removes everything this proxy left in any queue. Studios in `unstopped` keep their holder,
 /// marked for recovery.
 pub fn Queue.clean_up_on_exit(q: Queue, unstopped: Vec<str>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
 {
     let entries = try { std.sys.Fs.list(q.cfg.dir)? } catch { std.sys.IoError { .. } => [] }
     for entry in entries {
