@@ -91,7 +91,9 @@ struct ProxyAgent {
 
 impl ProxyAgent {
     fn spawn(state_dir: &Path, owner: &str, extra_env: &[(&str, &str)]) -> Self {
-        let proxy_bin = env!("CARGO_BIN_EXE_studio-queue");
+        // Lets another implementation of the proxy, such as the one in `blood/`, run these scenarios.
+        let proxy_bin = std::env::var("STUDIO_QUEUE_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_studio-queue").to_string());
         let mock_bin = find_mock_studio_bin();
 
         let mut cmd = Command::new(proxy_bin);
