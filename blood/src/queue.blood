@@ -1,0 +1,641 @@
+/// The cross-process FIFO queue: one lock file and one JSON state file per Studio.
+///
+/// Names, JSON shape and rules match `src/queue.rs`, so both proxies can share a state directory.
+namespace studio_queue
+
+priv const RECENT_EDIT_RETENTION_MS: u64 = 600_000
+priv const RECENT_EDIT_NOTICE_WINDOW_MS: u64 = 300_000
+priv const RECENT_EDIT_CAP: u64 = 50
+priv const PLAY_STARTUP_GRACE_MS: u64 = 30_000
+priv const ACTIVE_EDIT_MIN_STALE_MS: u64 = 60_000
+
+pub struct Config {
+    dir: str,
+    wait_ms: u64 = 240_000,
+    max_hold_ms: u64 = 600_000,
+    idle_hold_ms: u64 = 60_000,
+    edit_settle_ms: u64 = 5_000,
+    max_edit_wait_ms: u64 = 30_000,
+    retry_grace_ms: u64 = 90_000,
+    probe_interval_ms: u64 = 10_000,
+    waiter_stale_ms: u64 = 15_000,
+}
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    let text = (std.sys.Env.var(name) ?? "").trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn env_ms(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(env_text(name) ?? "") ?? fallback
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let base = env_text("LOCALAPPDATA") ?? (env_text("TEMP") ?? ".")
+    let d = Config { dir: env_text("STUDIO_QUEUE_DIR") ?? "$base/Roblox/studio-queue" }
+    Config {
+        wait_ms: env_ms("STUDIO_QUEUE_WAIT_MS", env_ms("STUDIO_LOCK_WAIT_MS", d.wait_ms)),
+        max_hold_ms: env_ms("STUDIO_QUEUE_MAX_HOLD_MS", env_ms("STUDIO_LOCK_MAX_HOLD_MS", d.max_hold_ms)),
+        idle_hold_ms: env_ms("STUDIO_QUEUE_IDLE_HOLD_MS", d.idle_hold_ms),
+        edit_settle_ms: env_ms("STUDIO_QUEUE_EDIT_SETTLE_MS", d.edit_settle_ms),
+        max_edit_wait_ms: env_ms("STUDIO_QUEUE_MAX_EDIT_WAIT_MS", d.max_edit_wait_ms),
+        retry_grace_ms: env_ms("STUDIO_QUEUE_RETRY_GRACE_MS", d.retry_grace_ms),
+        probe_interval_ms: env_ms("STUDIO_QUEUE_PROBE_INTERVAL_MS", d.probe_interval_ms),
+        waiter_stale_ms: env_ms("STUDIO_QUEUE_WAITER_STALE_MS", d.waiter_stale_ms),
+        ..d
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum HoldKind {
+    @std.Json(rename_all: "snake_case") ManualPlay,
+    Playtest,
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum EditScope {
+    @std.Json(rename_all: "snake_case") Script,
+    Exclusive,
+}
+
+@derive(std.Json, Eq)
+pub struct Holder {
+    owner_id: str,
+    pid: u32,
+    kind: HoldKind,
+    since_ms: u64,
+    last_activity_ms: u64,
+    @std.Json(default: true) last_probe_ms: Option<u64>,
+    play_active: bool = true,
+    needs_recovery: bool = false,
+    @std.Json(default: true) last_recovery_ms: Option<u64>,
+}
+
+@derive(std.Json, Eq)
+pub struct Waiter {
+    owner_id: str,
+    pid: u32,
+    seq: u64,
+    enqueued_ms: u64,
+    heartbeat_ms: u64,
+    @std.Json(default: true) timed_out_at_ms: Option<u64>,
+    tool: str,
+    @std.Json(default: true) edit_scope: Option<EditScope>,
+    @std.Json(default: true) edit_target: Option<str>,
+}
+
+@derive(std.Json, Eq)
+pub struct ActiveEdit {
+    id: str,
+    owner_id: str,
+    pid: u32,
+    tool: str,
+    target: str,
+    scope: EditScope = EditScope.Exclusive,
+    started_ms: u64,
+    heartbeat_ms: u64 = 0,
+}
+
+@derive(std.Json, Eq)
+pub struct ActiveOp {
+    id: str,
+    owner_id: str,
+    pid: u32,
+    tool: str,
+    started_ms: u64,
+    heartbeat_ms: u64 = 0,
+}
+
+@derive(std.Json, Eq)
+pub struct EditRecord { owner_id: str, tool: str, target: str, finished_ms: u64 }
+
+@derive(std.Json, Eq)
+pub struct QueueState {
+    studio_id: str,
+    @std.Json(default: true) holder: Option<Holder>,
+    @std.Json(default: true) waiters: Vec<Waiter>,
+    @std.Json(default: true) active_edits: Vec<ActiveEdit>,
+    @std.Json(default: true) active_ops: Vec<ActiveOp>,
+    @std.Json(default: true) recent_edits: Vec<EditRecord>,
+    next_seq: u64 = 1,
+}
+
+priv fn QueueState.empty(studio: str) -> QueueState {
+    QueueState {
+        studio_id: studio.clone(), holder: .None, waiters: [], active_edits: [], active_ops: [], recent_edits: [],
+    }
+}
+
+pub struct Busy {
+    holder: Option<Holder>,
+    position: u64,
+    queue_len: u64,
+    probe: bool = false,
+    force_stop: bool = false,
+    recover: bool = false,
+}
+
+pub enum Outcome {
+    /// `id` names the registered edit or runtime operation, if the call registers one.
+    Granted { id: str, edits: Vec<EditRecord> },
+    WaitingForEdits { remaining_ms: u64, active_work: bool },
+    Busy(Busy),
+}
+
+priv fn granted() -> Outcome { Outcome.Granted { id: "", edits: [] } }
+
+/// A queue seen by one proxy: every change it makes is on behalf of `owner` and `pid`.
+pub struct Queue { cfg: Config, owner: str, pid: u32, priv next_id: u64 = 1 }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    match (try std.sys.Process.kill(pid.to_u64(), 0)) {
+        .Ok(_) => true,
+        .Err(e) => e.code == std.os.EPERM,
+    }
+}
+
+priv fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+@overflow(wrap)
+priv fn fnv1a64(s: str) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() { hash = (hash ^ s.byte(i).to_u64()) * 0x100_0000_01b3 }
+    hash
+}
+
+priv const RESERVED_NAMES: str =
+    " con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9 "
+
+pub fn sanitize_studio_id(studio: str) -> str {
+    if studio.is_empty() { return "default" }
+    let safe = ""
+    let replaced = false
+    for c in studio.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == 45 || c == 95) {
+            std.text.push_char(mut safe, c)
+        } else {
+            safe.push("_")
+            replaced = true
+        }
+    }
+    if replaced || safe.len() > 64 {
+        let digits = "0123456789abcdef"
+        let hash = fnv1a64(studio)
+        let keep = std.num.min(safe.len(), 48)
+        let short = "${safe[0u64..keep]}_"
+        for i in 0..16u64 {
+            let at = (hash >> (60 - i * 4)) & 15
+            short.push(digits[at..at + 1])
+        }
+        safe = move short
+    }
+    let probe = " ${std.text.ascii_lower_str(safe)} "
+    if RESERVED_NAMES.contains(probe) { "_$safe" } else { move safe }
+}
+
+test "studio ids become safe, distinct file names" {
+    assert sanitize_studio_id("s1") == "s1"
+    assert sanitize_studio_id("con") == "_con"
+    assert sanitize_studio_id("NUL") == "_NUL"
+    assert sanitize_studio_id("a/b") != sanitize_studio_id("a:b")
+    // Same name as the Rust proxy, or the two would queue separately.
+    assert sanitize_studio_id("a/b") == "a_b_e620c3190468cf61"
+}
+
+priv fn replace_file(path: str, tmp: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(tmp, .Truncate)?
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    // A reader without the lock (`studio-queue status`) can briefly hold the old file open.
+    loop (attempt: i64 = 1) {
+        match (try std.sys.Fs.rename(tmp, path)) {
+            .Ok(_) => { break }
+            .Err(e) => {
+                if attempt == 5 || e.kind != .Denied { fail e }
+                std.sys.Clock.sleep(std.time.millis(5 * attempt))
+                continue(attempt + 1)
+            }
+        }
+    }
+}
+
+priv fn Queue.mine(q: Queue, owner: str, pid: u32) -> bool { pid == q.pid && owner == q.owner }
+
+/// Runs `f` on the pruned state of `studio` under its file lock, saving the state if it changed.
+priv fn Queue.update<R>(q: Queue, studio: str, f: |mut QueueState, u64| -> R from { f }) -> R
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(q.cfg.dir)?
+    let base = "${q.cfg.dir}/${sanitize_studio_id(studio)}"
+    let path = "$base.json"
+    // Closing the descriptor releases the lock.
+    let lock = std.sys.Fs.open("$base.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path } => if kind == .NotFound { "" } else { fail std.sys.io(kind, path) },
+        std.Malformed { .. } => "",
+    }
+    let state = try { std.json.decode<QueueState>(raw)? } catch { std.json.Bad { .. } => QueueState.empty(studio) }
+    let before = state.clone()
+    let now = now_ms()
+    prune(mut state, now, q.cfg)
+    let result = f(mut state, now)
+    if raw.is_empty() || state != before {
+        replace_file(path, "$path.tmp.${q.pid}", std.json.encode_pretty(state))?
+    }
+    result
+}
+
+priv fn prune(mut s: QueueState, now: u64, cfg: Config) needs { std.sys.Process } {
+    if s.holder is .Some(h) {
+        if !pid_alive(h.pid) || since(now, h.last_activity_ms) > cfg.max_hold_ms {
+            s.holder = .Some(Holder { needs_recovery: true, ..h.clone() })
+        }
+    }
+    s.waiters.retain { w =>
+        pid_alive(w.pid) && match w.timed_out_at_ms {
+            .Some(t) => since(now, t) <= cfg.retry_grace_ms,
+            .None => since(now, w.heartbeat_ms) <= cfg.waiter_stale_ms,
+        }
+    }
+    s.waiters.sort_by_key { w => w.seq }
+    let stale_ms = std.num.min(std.num.max(cfg.max_edit_wait_ms, ACTIVE_EDIT_MIN_STALE_MS), cfg.max_hold_ms)
+    s.active_edits.retain { e =>
+        pid_alive(e.pid) && since(now, std.num.max(e.heartbeat_ms, e.started_ms)) <= stale_ms
+    }
+    s.active_ops.retain { o =>
+        pid_alive(o.pid) && since(now, std.num.max(o.heartbeat_ms, o.started_ms)) <= stale_ms
+    }
+    s.recent_edits.retain { r => since(now, r.finished_ms) <= RECENT_EDIT_RETENTION_MS }
+    while s.recent_edits.len() > RECENT_EDIT_CAP { let _ = s.recent_edits.try_remove(0) }
+}
+
+/// The live lease this proxy may act on: its own, and not waiting for recovery.
+priv fn Queue.holds(q: Queue, s: QueueState) -> bool {
+    match s.holder {
+        .Some(h) => q.mine(h.owner_id, h.pid) && !h.needs_recovery,
+        .None => false,
+    }
+}
+
+/// Refreshes this proxy's lease; `false` if it no longer has one.
+priv fn Queue.touch(q: Queue, mut s: QueueState, now: u64) -> bool {
+    if !q.holds(s) { return false }
+    if s.holder is .Some(h) { s.holder = .Some(Holder { last_activity_ms: now, ..h.clone() }) }
+    true
+}
+
+priv fn Queue.leave_line(q: Queue, mut s: QueueState) {
+    s.waiters.retain { w => !q.mine(w.owner_id, w.pid) }
+}
+
+priv fn Queue.join_line(q: Queue, mut s: QueueState, tool: str, scope: Option<EditScope>, target: Option<str>, now: u64) -> u64 {
+    let slot: Option<u64> = s.waiters.find_index { w => q.mine(w.owner_id, w.pid) }
+    if slot is .None {
+        // A replacement proxy can reclaim a dormant retry slot, never a live wait.
+        slot = s.waiters.find_index { w => w.owner_id == q.owner && w.timed_out_at_ms.is_some() }
+    }
+    if slot is .Some(i) {
+        let w = s.waiters[i].clone()
+        let seq = w.seq
+        s.waiters[i] = Waiter {
+            pid: q.pid, heartbeat_ms: now, timed_out_at_ms: .None, tool: tool.clone(),
+            edit_scope: scope, edit_target: target.clone(), ..w
+        }
+        return seq
+    }
+    let seq = std.num.max(s.next_seq, 1)
+    s.next_seq = seq + 1
+    s.waiters.push(Waiter {
+        owner_id: q.owner.clone(), pid: q.pid, seq, enqueued_ms: now, heartbeat_ms: now,
+        timed_out_at_ms: .None, tool: tool.clone(), edit_scope: scope, edit_target: target.clone(),
+    })
+    seq
+}
+
+priv fn is_first(s: QueueState, seq: u64) -> bool {
+    !s.waiters.any { w => w.timed_out_at_ms.is_none() && w.seq < seq }
+}
+
+/// `true` when `last` is unset or at least `interval` ago.
+priv fn is_due(last: Option<u64>, now: u64, interval: u64) -> bool {
+    match last { .Some(t) => since(now, t) >= interval, .None => true }
+}
+
+/// Describes the queue to a blocked caller and hands it any recovery work that is due.
+priv fn busy(mut s: QueueState, seq: u64, now: u64, cfg: Config) -> Outcome {
+    let position: u64 = 1
+    let queue_len: u64 = 0
+    for w in s.waiters {
+        if w.timed_out_at_ms.is_none() {
+            queue_len += 1
+            if w.seq < seq { position += 1 }
+        }
+    }
+    let out = Busy { holder: .None, position, queue_len: std.num.max(queue_len, 1) }
+    let .Some(held) = s.holder else { return .Busy(move out) }
+    let h = held.clone()
+    let first = position == 1
+    let recovery_due = is_due(h.last_recovery_ms, now, std.num.clamp(cfg.probe_interval_ms, 100, 2_000))
+    if h.needs_recovery {
+        if first && recovery_due {
+            h.last_recovery_ms = .Some(now)
+            out.recover = true
+        }
+    } else if h.kind == .ManualPlay {
+        let idle_ms = since(now, h.last_activity_ms)
+        if first && recovery_due && idle_ms >= cfg.idle_hold_ms + std.num.min(cfg.idle_hold_ms, 10_000) {
+            h.last_recovery_ms = .Some(now)
+            out.force_stop = true
+        }
+        let settled = h.play_active || since(now, h.since_ms) >= PLAY_STARTUP_GRACE_MS
+        if settled && idle_ms >= cfg.probe_interval_ms && is_due(h.last_probe_ms, now, cfg.probe_interval_ms) {
+            h.last_probe_ms = .Some(now)
+            out.probe = true
+        }
+    }
+    out.holder = .Some(h.clone())
+    s.holder = .Some(move h)
+    .Busy(move out)
+}
+
+priv fn Queue.other_recent_edits(q: Queue, s: QueueState, now: u64) -> Vec<EditRecord> {
+    s.recent_edits.filter { r => r.owner_id != q.owner && since(now, r.finished_ms) <= RECENT_EDIT_NOTICE_WINDOW_MS }
+}
+
+priv fn Queue.acquire_play_in(q: Queue, mut s: QueueState, now: u64, kind: HoldKind, tool: str, wait_for_settle: bool) -> Outcome {
+    if q.holds(s) {
+        let .Some(h) = s.holder else { return granted() }
+        if h.kind != .Playtest {
+            s.holder = .Some(Holder { last_activity_ms: now, kind, ..h.clone() })
+            q.leave_line(mut s)
+            return Outcome.Granted { id: "", edits: q.other_recent_edits(s, now) }
+        }
+    }
+    let seq = q.join_line(mut s, tool, .None, .None, now)
+    if s.holder.is_some() || !is_first(s, seq) { return busy(mut s, seq, now, q.cfg) }
+    let others_edit = s.active_edits.any { e => !q.mine(e.owner_id, e.pid) }
+    let others_run = s.active_ops.any { o => !q.mine(o.owner_id, o.pid) }
+    if others_edit || others_run {
+        return Outcome.WaitingForEdits {
+            remaining_ms: std.num.clamp(q.cfg.edit_settle_ms, 50, 100), active_work: true,
+        }
+    }
+    if wait_for_settle {
+        let newest: u64 = 0
+        for r in s.recent_edits {
+            if r.owner_id != q.owner { newest = std.num.max(newest, r.finished_ms) }
+        }
+        let elapsed = since(now, newest)
+        if elapsed < q.cfg.edit_settle_ms {
+            return Outcome.WaitingForEdits { remaining_ms: q.cfg.edit_settle_ms - elapsed, active_work: false }
+        }
+    }
+    q.leave_line(mut s)
+    s.holder = .Some(Holder {
+        owner_id: q.owner.clone(), pid: q.pid, kind, since_ms: now, last_activity_ms: now,
+        last_probe_ms: .None, play_active: false, last_recovery_ms: .None,
+    })
+    Outcome.Granted { id: "", edits: q.other_recent_edits(s, now) }
+}
+
+pub fn Queue.acquire_play(q: Queue, studio: str, kind: HoldKind, tool: str, wait_for_settle: bool) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, now => q.acquire_play_in(mut s, now, kind, tool, wait_for_settle) }?
+}
+
+priv fn Queue.begin_op_in(q: Queue, mut s: QueueState, now: u64, id: str, tool: str) -> Outcome {
+    if !q.touch(mut s, now) {
+        let seq = q.join_line(mut s, tool, .None, .None, now)
+        if s.holder.is_some() || !is_first(s, seq) { return busy(mut s, seq, now, q.cfg) }
+    }
+    q.leave_line(mut s)
+    s.active_ops.push(ActiveOp {
+        id: id.clone(), owner_id: q.owner.clone(), pid: q.pid, tool: tool.clone(), started_ms: now, heartbeat_ms: now,
+    })
+    Outcome.Granted { id: id.clone(), edits: [] }
+}
+
+/// Admits a call that must not overlap another agent's Play session, and registers it so that no
+/// Play session starts before [[Queue.end_op]].
+pub fn Queue.begin_op(mut q: Queue, studio: str, tool: str) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    let id = "${q.owner}-${q.pid}-op-${q.next_id}"
+    q.next_id += 1
+    q.update(studio) { mut s, now => q.begin_op_in(mut s, now, id, tool) }?
+}
+
+priv fn drop_op(mut s: QueueState, id: str) { s.active_ops.retain { o => o.id != id } }
+
+pub fn Queue.end_op(q: Queue, studio: str, id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, _ => drop_op(mut s, id) }?
+}
+
+priv fn edits_conflict(a: EditScope, a_target: str, b: EditScope, b_target: str) -> bool {
+    if a == .Exclusive || b == .Exclusive { return true }
+    let x = normalize_edit_target(a_target)
+    let y = normalize_edit_target(b_target)
+    x.is_empty() || y.is_empty() || x == y
+}
+
+priv fn Queue.begin_edit_in(q: Queue, mut s: QueueState, now: u64, id: str, tool: str, target: str, scope: EditScope) -> Outcome {
+    let held_by_other = s.holder.is_some() && !q.touch(mut s, now)
+    let conflict = s.active_edits.any { e => edits_conflict(e.scope, e.target, scope, target) }
+    let queued: Option<u64> = .None
+    for w in s.waiters { if q.mine(w.owner_id, w.pid) { queued = .Some(w.seq) } }
+    let my_seq = queued ?? std.u64.MAX
+    let behind = false
+    for w in s.waiters {
+        if q.mine(w.owner_id, w.pid) || w.timed_out_at_ms.is_some() || w.seq >= my_seq { continue }
+        behind = behind || match w.edit_scope {
+            .Some(other) => edits_conflict(other, w.edit_target ?? "", scope, target),
+            // An editor already queued behind a Play waiter keeps its place; a fresh edit may pass.
+            .None => queued.is_some(),
+        }
+    }
+    if held_by_other || conflict || behind {
+        let seq = q.join_line(mut s, tool, .Some(scope), .Some(target.clone()), now)
+        return busy(mut s, seq, now, q.cfg)
+    }
+    q.leave_line(mut s)
+    s.active_edits.push(ActiveEdit {
+        id: id.clone(), owner_id: q.owner.clone(), pid: q.pid, tool: tool.clone(), target: target.clone(),
+        scope, started_ms: now, heartbeat_ms: now,
+    })
+    Outcome.Granted { id: id.clone(), edits: [] }
+}
+
+pub fn Queue.begin_edit(mut q: Queue, studio: str, tool: str, target: str, scope: EditScope) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    let id = "${q.owner}-${q.pid}-${q.next_id}"
+    q.next_id += 1
+    q.update(studio) { mut s, now => q.begin_edit_in(mut s, now, id, tool, target, scope) }?
+}
+
+priv fn end_edit_in(mut s: QueueState, now: u64, id: str, recorded: bool) {
+    let .Some(i) = s.active_edits.find_index({ e => e.id == id }) else { return }
+    let .Some(e) = s.active_edits.try_remove(i) else { return }
+    if !recorded { return }
+    s.recent_edits.push(EditRecord {
+        owner_id: e.owner_id.clone(), tool: e.tool.clone(), target: e.target.clone(), finished_ms: now,
+    })
+    if s.recent_edits.len() > RECENT_EDIT_CAP { let _ = s.recent_edits.try_remove(0) }
+}
+
+/// Ends an edit; a `recorded` one makes other agents' next Play start settle first.
+pub fn Queue.end_edit(q: Queue, studio: str, id: str, recorded: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, now => end_edit_in(mut s, now, id, recorded) }?
+}
+
+priv fn Queue.stop_play_in(q: Queue, mut s: QueueState, now: u64, tool: str) -> Outcome {
+    if s.holder.is_none() || q.holds(s) {
+        q.leave_line(mut s)
+        return granted()
+    }
+    let seq = q.join_line(mut s, tool, .None, .None, now)
+    busy(mut s, seq, now, q.cfg)
+}
+
+/// Stopping Play is allowed at once unless another agent holds the session.
+pub fn Queue.stop_play(q: Queue, studio: str, tool: str) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, now => q.stop_play_in(mut s, now, tool) }?
+}
+
+pub fn Queue.touch_holder(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    q.update(studio) { mut s, now => q.touch(mut s, now) } ?? false
+}
+
+priv fn Queue.mark_active_in(q: Queue, mut s: QueueState, now: u64) -> bool {
+    if !q.touch(mut s, now) { return false }
+    if s.holder is .Some(h) { s.holder = .Some(Holder { play_active: true, ..h.clone() }) }
+    true
+}
+
+pub fn Queue.mark_play_active(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    q.update(studio) { mut s, now => q.mark_active_in(mut s, now) } ?? false
+}
+
+priv fn Queue.settle_holder(q: Queue, mut s: QueueState, stopped: bool) {
+    let .Some(h) = s.holder else { return }
+    if !q.mine(h.owner_id, h.pid) { return }
+    if stopped && !h.needs_recovery {
+        s.holder = .None
+    } else {
+        s.holder = .Some(Holder { needs_recovery: true, last_recovery_ms: .None, ..h.clone() })
+    }
+}
+
+/// Ends this proxy's lease: freed when Studio is known to be in Edit mode, and otherwise kept for
+/// the next agent to recover.
+pub fn Queue.end_hold(q: Queue, studio: str, stopped: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, _ => q.settle_holder(mut s, stopped) }?
+}
+
+priv fn clear_matching(mut s: QueueState, owner: str, since_ms: u64) {
+    let .Some(h) = s.holder else { return }
+    if h.owner_id == owner && h.since_ms == since_ms { s.holder = .None }
+}
+
+/// Frees a lease that was verified stopped, unless a different one has replaced it.
+pub fn Queue.clear_if_matches(q: Queue, studio: str, owner: str, since_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, _ => clear_matching(mut s, owner, since_ms) }?
+}
+
+priv fn Queue.time_out_in(q: Queue, mut s: QueueState, now: u64) {
+    for w in mut s.waiters { if q.mine(w.owner_id, w.pid) { w.timed_out_at_ms = .Some(now) } }
+}
+
+pub fn Queue.mark_timed_out(q: Queue, studio: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, now => q.time_out_in(mut s, now) }?
+}
+
+pub fn Queue.remove_waiter(q: Queue, studio: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, _ => q.leave_line(mut s) }?
+}
+
+priv fn Queue.heartbeat_in(q: Queue, mut s: QueueState, now: u64) {
+    for e in mut s.active_edits { if q.mine(e.owner_id, e.pid) { e.heartbeat_ms = now } }
+    for o in mut s.active_ops { if q.mine(o.owner_id, o.pid) { o.heartbeat_ms = now } }
+    let _ = q.touch(mut s, now)
+}
+
+/// Keeps this proxy's running edits, operations and lease from going stale.
+pub fn Queue.heartbeat(q: Queue, studio: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    q.update(studio) { mut s, now => q.heartbeat_in(mut s, now) }?
+}
+
+priv fn Queue.is_idle_in(q: Queue, s: QueueState, now: u64) -> bool {
+    let .Some(h) = s.holder else { return false }
+    let wanted = s.waiters.any { w => w.timed_out_at_ms.is_none() && !q.mine(w.owner_id, w.pid) }
+    wanted && q.holds(s) && h.kind == .ManualPlay && since(now, h.last_activity_ms) >= q.cfg.idle_hold_ms
+}
+
+/// Whether this proxy sits idle in manual Play while another agent waits.
+pub fn Queue.should_evict_idle(q: Queue, studio: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    q.update(studio) { mut s, now => q.is_idle_in(s, now) } ?? false
+}
+
+priv fn Queue.leave_in(q: Queue, mut s: QueueState, stopped: bool) {
+    q.settle_holder(mut s, stopped)
+    q.leave_line(mut s)
+    s.active_edits.retain { e => !q.mine(e.owner_id, e.pid) }
+    s.active_ops.retain { o => !q.mine(o.owner_id, o.pid) }
+}
+
+/// Removes everything this proxy left in any queue. Studios in `unstopped` keep their holder,
+/// marked for recovery.
+pub fn Queue.clean_up_on_exit(q: Queue, unstopped: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    let entries = try { std.sys.Fs.list(q.cfg.dir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read_text("${q.cfg.dir}/${entry.name}") ?? ""
+        let .Ok(state) = (try std.json.decode<QueueState>(raw)) else { continue }
+        let stopped = !unstopped.contains(state.studio_id)
+        q.update(state.studio_id) { mut s, _ => q.leave_in(mut s, stopped) }?
+    }
+}
+
+pub fn recent_edits_notice(edits: Vec<EditRecord>) -> Option<str> {
+    let seen: Vec<str> = []
+    for back in 1..=edits.len() {
+        let e = edits[edits.len() - back]
+        let entry = "${e.target} (${e.tool})"
+        if !seen.contains(entry) { seen.push(move entry) }
+        if seen.len() == 5 { break }
+    }
+    if seen.is_empty() { return .None }
+    seen.reverse()
+    .Some("[studio-queue] Recent edits by other agents: ${std.text.join(seen, ", ")}")
+}

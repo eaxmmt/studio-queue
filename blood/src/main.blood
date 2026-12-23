@@ -1,0 +1,27 @@
+namespace studio_queue
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Kernel32, std.tasks.PoolTasks } {
+        let cmd = std.sys.command(std.sys.Env.var("STUDIO_QUEUE_CHILD_CMD") ?? "")
+        cmd.args.push("--upstream")
+        let up = Upstream.spawn(cmd) catch { std.sys.IoError { .. } => { return 1 } }
+        scope {
+            let pump = fork {
+                let buf = std.bytes.Bytes.new()
+                let chunk = Vec.filled(65536u64, 0u8)
+                while up.read(mut buf, mut chunk) {
+                    let _ = try std.sys.Stdio.write_out(buf.view_of())
+                    buf.clear()
+                }
+            }
+            let buf = std.bytes.Bytes.new()
+            while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {
+                let _ = up.write(buf.view_of())
+                buf.clear()
+            }
+            std.sys.Process.exit(0)
+            std.tasks.Task.join_ok(move pump)
+        }
+        0
+    }
+}

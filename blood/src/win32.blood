@@ -1,0 +1,152 @@
+/// The upstream MCP child, with pipes that two threads can use at once.
+///
+/// `std.sys.IoChild` takes `mut` for reads and writes alike, so one thread cannot block reading
+/// while another writes. A proxy does exactly that, hence these direct kernel32 bindings.
+namespace studio_queue
+
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr { priv addr: u64 }
+
+priv fn ptr_of(addr: u64) -> Option<WinPtr> {
+    if addr == 0 { .None } else { .Some(WinPtr { addr }) }
+}
+
+@derive(Copy)
+@repr(C)
+priv struct ProcessInfo { h_process: u64, h_thread: u64, process_id: u32, thread_id: u32 }
+
+pub shareable extern service Kernel32 {
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    priv fn create_pipe(mut read_end: u64, mut write_end: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    priv fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    priv fn get_std_handle(which: u32) -> u64 = "GetStdHandle";
+    priv fn create_job_object(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
+    priv fn set_information_job_object(job: u64, class: u32, @ptr info: [u64], len: u32) -> i32 = "SetInformationJobObject";
+    priv fn assign_process_to_job_object(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    priv fn create_process(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: Option<WinPtr>,
+        thread_attrs: Option<WinPtr>,
+        inherit_handles: i32,
+        creation_flags: u32,
+        @ptr env_block: Option<[u16]>,
+        @ptr cur_dir: Option<[u16]>,
+        @ptr startup_info: [u64],
+        mut proc_info: ProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    priv fn resume_thread(thread: u64) -> u32 = "ResumeThread";
+    priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    priv fn get_exit_code_process(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    priv fn terminate_process(process: Option<WinPtr>, code: u32) -> i32 = "TerminateProcess";
+    priv fn read_file(handle: Option<WinPtr>, @ptr mut buf: [u8], len: u32, mut got: u32, overlapped: Option<WinPtr>) -> i32 = "ReadFile";
+    priv fn write_file(handle: Option<WinPtr>, @ptr buf: [u8], len: u32, mut put: u32, overlapped: Option<WinPtr>) -> i32 = "WriteFile";
+}
+
+priv const HANDLE_FLAG_INHERIT: u32 = 1
+priv const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4
+priv const STARTF_USESTDHANDLES: u64 = 0x100
+priv const CREATE_SUSPENDED: u32 = 0x4
+priv const CREATE_NO_WINDOW: u32 = 0x0800_0000
+priv const JOB_EXTENDED_LIMIT_INFO: u32 = 9
+priv const JOB_KILL_ON_CLOSE: u64 = 0x2000
+priv const PIPE_BYTES: u32 = 65536
+priv const WAIT_OBJECT_0: u32 = 0
+
+/// Raw handles of the running child. They live until the proxy process exits, which also closes
+/// the job and so ends the child's whole process tree, even after a crash.
+@derive(Copy)
+pub struct Upstream { priv process: u64, priv job: u64, priv stdin: u64, priv stdout: u64 }
+
+priv fn close_all(handles: [u64]) needs { Kernel32 } {
+    for h in handles { if h != 0 { let _ = Kernel32.close_handle(h) } }
+}
+
+/// Starts `cmd` (searching `PATH`) inside a kill-on-close job, inheriting only its three streams.
+pub fn Upstream.spawn(cmd: std.sys.Command) -> Upstream needs { Kernel32 } fails { std.sys.IoError } {
+    let failed = std.sys.io(.NotFound, cmd.program)
+    let in_r: u64 = 0
+    let in_w: u64 = 0
+    let out_r: u64 = 0
+    let out_w: u64 = 0
+    if Kernel32.create_pipe(mut in_r, mut in_w, .None, PIPE_BYTES) == 0 { fail failed }
+    if Kernel32.create_pipe(mut out_r, mut out_w, .None, PIPE_BYTES) == 0 {
+        close_all([in_r, in_w])
+        fail failed
+    }
+    let _ = Kernel32.set_handle_information(in_r, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+    let _ = Kernel32.set_handle_information(out_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+
+    let job = Kernel32.create_job_object(.None, .None)
+    if job != 0 {
+        let info: [u64; 18] = [0u64; 18]
+        info[2] = JOB_KILL_ON_CLOSE
+        let _ = Kernel32.set_information_job_object(job, JOB_EXTENDED_LIMIT_INFO, info[0u64..18u64], 144)
+    }
+
+    // STARTUPINFOW: cb at byte 0, dwFlags at 60, then hStdInput, hStdOutput and hStdError at 80.
+    let startup: [u64; 13] = [0u64; 13]
+    startup[0] = 104
+    startup[7] = STARTF_USESTDHANDLES << 32
+    startup[10] = in_r
+    startup[11] = out_w
+    startup[12] = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+    let line = std.sys.utf8_to_utf16_nul(std.sys.win_command_line_for(cmd))
+    let cwd = std.sys.utf8_to_utf16_nul(cmd.cwd)
+    let cwd_arg: Option<[u16]> = if cmd.cwd.is_empty() { .None } else { .Some(cwd.view_of()) }
+    let info = ProcessInfo { h_process: 0, h_thread: 0, process_id: 0, thread_id: 0 }
+    let created: i32 = {
+        let text: [u16] = line.slice_mut(0u64, line.len())
+        Kernel32.create_process(
+            .None, mut text, .None, .None, 1, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            .None, cwd_arg, startup[0u64..13u64], mut info,
+        )
+    }
+    close_all([in_r, out_w])
+    if created == 0 {
+        close_all([in_w, out_r, job])
+        fail failed
+    }
+    if job != 0 { let _ = Kernel32.assign_process_to_job_object(job, info.h_process) }
+    let _ = Kernel32.resume_thread(info.h_thread)
+    close_all([info.h_thread])
+    Upstream { process: info.h_process, job, stdin: in_w, stdout: out_r }
+}
+
+/// Blocks for the child's next output, appending it to `into`. `false` once the child closed it.
+pub fn Upstream.read(u: Upstream, mut into: std.bytes.Bytes, mut chunk: Vec<u8>) -> bool needs { Kernel32 } {
+    let got: u32 = 0
+    let size = chunk.len()
+    let ok = {
+        let space: [u8] = chunk.slice_mut(0u64, size)
+        Kernel32.read_file(ptr_of(u.stdout), mut space, size.to_u32(), mut got, .None)
+    }
+    if ok == 0 || got == 0 { return false }
+    into.push_bytes(chunk.view_of()[0u64..got.to_u64()])
+    true
+}
+
+/// Writes all of `bytes` to the child's stdin; `false` if the child closed it.
+pub fn Upstream.write(u: Upstream, bytes: [u8]) -> bool needs { Kernel32 } {
+    loop (at: u64 = 0) {
+        if at >= bytes.len() { break true }
+        let put: u32 = 0
+        let rest = bytes[at..bytes.len()]
+        if Kernel32.write_file(ptr_of(u.stdin), rest, rest.len().to_u32(), mut put, .None) == 0 { break false }
+        continue(at + put.to_u64())
+    }
+}
+
+/// The child's exit code if it ends within `timeout_ms`.
+pub fn Upstream.exit_within(u: Upstream, timeout_ms: u32) -> Option<u32> needs { Kernel32 } {
+    if Kernel32.wait_for_single_object(u.process, timeout_ms) != WAIT_OBJECT_0 { return .None }
+    let code: u32 = 1
+    let _ = Kernel32.get_exit_code_process(u.process, mut code)
+    .Some(code)
+}
+
+pub fn Upstream.kill(u: Upstream) needs { Kernel32 } {
+    let _ = Kernel32.terminate_process(ptr_of(u.process), 1)
+    let _ = u.exit_within(2000)
+}

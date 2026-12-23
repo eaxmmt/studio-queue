@@ -1,0 +1,208 @@
+/// What each Studio tool needs from the queue, and how to read Studio's replies. Mirrors
+/// `src/tools.rs`.
+namespace studio_queue
+
+@derive(Eq, Copy)
+pub enum ToolClass { NonBlocking, PlayStart, PlayStop, Playtest, Edit, Runtime }
+
+priv const NON_BLOCKING_TOOLS: str = " list_roblox_studios get_studio_state list_roblox_skills get_roblox_skill create_skill edit_skill get_best_practices search_asset skill http_get submit_feedback store_image upload_image wait_job_finished script_read script_grep script_search list_place list_plugin_actions list_plugin_guis "
+priv const EDIT_TOOLS: str = " open_cloud_invoke multi_edit insert_asset save_place open_place close_place generate_scene generate_procedural_model generate_mesh generate_material generate_texture generate_avatar generate_animation auto_setup_avatar segment_mesh "
+
+priv fn lists(names: str, name: str) -> bool { !name.contains(" ") && names.contains(" $name ") }
+
+priv fn arg_str(args: Option<std.json.DocNode>, key: str) -> Option<str> {
+    let .Some(node) = args else { return .None }
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+priv fn arg_bool(args: Option<std.json.DocNode>, key: str) -> Option<bool> {
+    let .Some(node) = args else { return .None }
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_bool()
+}
+
+/// Reads that an observer may make during another agent's Play session.
+pub fn is_observer_read(name: str, args: Option<std.json.DocNode>) -> bool {
+    if lists(" get_console_output search_game_tree inspect_instance ", name) { return true }
+    if name != "screen_capture" { return false }
+    let .Some(node) = args else { return true }
+    if !node.is_object() { return false }
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) { if !f.key_eq("studio_id") { return false } }
+    true
+}
+
+pub fn classify(name: str, args: Option<std.json.DocNode>) -> ToolClass {
+    if name == "subagent" { return .PlayStart }
+    if name == "playtest" { return .Playtest }
+    if name == "start_stop_play" {
+        return match arg_bool(args, "is_start") {
+            .Some(true) => .PlayStart,
+            .Some(false) => .PlayStop,
+            .None => .Runtime,
+        }
+    }
+    if lists(NON_BLOCKING_TOOLS, name) { return .NonBlocking }
+    if name == "execute_luau" {
+        return if (arg_str(args, "datamodel_type") ?? "") == "Edit" { .Edit } else { .Runtime }
+    }
+    if lists(EDIT_TOOLS, name) { .Edit } else { .Runtime }
+}
+
+/// The non-empty `studio_id` argument, or `""`.
+pub fn studio_of(args: Option<std.json.DocNode>) -> str { (arg_str(args, "studio_id") ?? "").trim() }
+
+pub fn edit_scope(name: str, args: Option<std.json.DocNode>) -> EditScope {
+    let path = arg_str(args, "file_path") ?? ""
+    if name == "multi_edit" && !path.trim().is_empty() { .Script } else { .Exclusive }
+}
+
+pub fn edit_target(name: str, args: Option<std.json.DocNode>) -> str {
+    let target = ""
+    if name == "multi_edit" { target = (arg_str(args, "file_path") ?? "").trim() }
+    if name == "execute_luau" { target = first_line(arg_str(args, "code") ?? "", 60) }
+    if target.is_empty() { name.clone() } else { target }
+}
+
+/// The first non-blank line of `text`, trimmed and cut to `max_chars` characters.
+pub fn first_line(text: str, max_chars: u64) -> str {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let out = ""
+        let count: u64 = 0
+        for c in line.chars() {
+            if count == max_chars { break }
+            std.text.push_char(mut out, c)
+            count += 1
+        }
+        return out
+    }
+    ""
+}
+
+/// One spelling for each script path: `game.` dropped, dots between parts, lower case.
+pub fn normalize_edit_target(target: str) -> str {
+    let parts: Vec<str> = []
+    for part in target.trim().replace("\\", ".").replace("/", ".").split(".") {
+        if !part.is_empty() { parts.push(std.text.ascii_lower_str(part)) }
+    }
+    if parts.len() > 1 && parts[0] == "game" { let _ = parts.try_remove(0) }
+    std.text.join(parts, ".")
+}
+
+@derive(Eq, Copy)
+pub enum StudioMode { Edit, Play, Unknown }
+
+/// `text` with every run of other characters turned into one space, padded with spaces, so that
+/// a whole word can be found with `contains(" word ")`.
+priv fn words_of(text: str) -> str {
+    let out = " "
+    for i in 0..text.len() {
+        let b = std.text.ascii_lower(text.byte(i))
+        if std.text.is_ascii_alnum(b) {
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
+        } else if !out.ends_with(" ") {
+            out.push(" ")
+        }
+    }
+    out.push(" ")
+    out
+}
+
+priv fn has_any(words: str, wanted: [str]) -> bool {
+    for w in wanted { if words.contains(" $w ") { return true } }
+    false
+}
+
+/// What the lines of a state report say, before weighing them.
+@derive(Copy)
+priv struct ModeSigns { edit: bool = false, play: bool = false, dm_edit: bool = false, dm_play: bool = false }
+
+priv fn ModeSigns.read(mut m: ModeSigns, key: str, value: str) {
+    let name = std.text.ascii_lower_str(key)
+    let words = words_of(value)
+    if name.contains("datamodel") || name.contains("data model") {
+        if has_any(words, ["client", "server"]) { m.dm_play = true }
+        if has_any(words, ["edit"]) { m.dm_edit = true }
+    } else if name.contains("playing") || name.contains("play_mode") || name.contains("playmode") {
+        if has_any(words, ["true", "yes"]) { m.play = true }
+        if has_any(words, ["false", "no"]) { m.edit = true }
+    } else if name.contains("mode") {
+        let edit = has_any(words, ["edit"])
+        let play = has_any(words, ["play", "playing", "playtest", "run", "running"])
+        if edit && !play { m.edit = true }
+        if play && !edit { m.play = true }
+    }
+}
+
+priv fn ModeSigns.verdict(m: ModeSigns) -> StudioMode {
+    if m.edit && m.play { return .Unknown }
+    if m.play { return .Play }
+    // An "Edit" label beside live Client or Server data models is a contradiction, not an answer.
+    if m.edit { return if m.dm_play { .Unknown } else { .Edit } }
+    if m.dm_play { .Play } else if m.dm_edit { .Edit } else { .Unknown }
+}
+
+/// Reads `get_studio_state` text or JSON; anything unclear is `Unknown`.
+pub fn parse_studio_mode(text: str) -> StudioMode {
+    let trimmed = text.trim()
+    let signs = ModeSigns {}
+    if trimmed.starts_with("{") {
+        if (try std.json.Doc.parse(trimmed)) is .Ok(doc) {
+            let root = doc.root()
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) { signs.read(f.key_str(), f.value.encode()) }
+            return signs.verdict()
+        }
+    }
+    for line in trimmed.lines() {
+        if (try line.find(":")) is .Ok(colon) {
+            signs.read(line[0u64..colon], line[colon + 1..line.len()])
+        } else {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.contains("in edit mode") || lower.contains("mode is edit") { signs.edit = true }
+            if lower.contains("in play mode") || lower.contains("mode is play") || lower.contains("currently playing") {
+                signs.play = true
+            }
+        }
+    }
+    signs.verdict()
+}
+
+test "tools are classified by what they touch" {
+    let doc = std.json.Doc.parse(r#"{"start":{"is_start":true},"stop":{"is_start":false},"edit":{"datamodel_type":"Edit"},"server":{"datamodel_type":"Server"}}"#)?
+    let args = doc.root()
+    assert classify("script_read", .None) == .NonBlocking
+    assert classify("start_stop_play", args.get("start")) == .PlayStart
+    assert classify("start_stop_play", args.get("stop")) == .PlayStop
+    assert classify("start_stop_play", .None) == .Runtime
+    assert classify("playtest", .None) == .Playtest
+    assert classify("subagent", .None) == .PlayStart
+    assert classify("execute_luau", args.get("edit")) == .Edit
+    assert classify("execute_luau", args.get("server")) == .Runtime
+    assert classify("multi_edit", .None) == .Edit
+    assert classify("screen_capture", .None) == .Runtime
+    assert classify("", .None) == .Runtime
+}
+
+test "edit targets compare by script, not by spelling" {
+    assert normalize_edit_target("game.ServerScriptService.Main") == normalize_edit_target("ServerScriptService/Main")
+    assert normalize_edit_target("  Game\\ReplicatedStorage\\Util  ") == "replicatedstorage.util"
+    assert first_line("\n  print('hi')\nprint('bye')", 60) == "print('hi')"
+}
+
+test "studio mode is read from every known report format" {
+    assert parse_studio_mode("- Current Studio Mode: Edit") == .Edit
+    assert parse_studio_mode("- Current Studio Mode: Play\n- Available DataModels: Client, Server") == .Play
+    assert parse_studio_mode("Studio Mode: edit\nAvailable DataModels: Edit") == .Edit
+    assert parse_studio_mode("Available DataModels: Edit") == .Edit
+    assert parse_studio_mode("Available DataModels: Client, Server") == .Play
+    assert parse_studio_mode(r#"{"current_studio_mode": "Edit", "available_datamodels": ["Edit"]}"#) == .Edit
+    assert parse_studio_mode(r#"{"is_playing": true}"#) == .Play
+    assert parse_studio_mode("Studio is currently in Edit mode.") == .Edit
+    assert parse_studio_mode("Studio is currently in Play mode.") == .Play
+    assert parse_studio_mode("Current Studio Mode: Edit\nAvailable DataModels: Client, Server") == .Unknown
+    assert parse_studio_mode("Error: studio not connected") == .Unknown
+}

@@ -1,0 +1,26 @@
+/// Blood port of the studio-queue proxy. Windows only: `win32.blood` binds the few kernel32
+/// calls that `std.sys` cannot express (see its header).
+Package {
+    name: "studio_queue"
+    version: "0.1.0"
+    src: "src"
+    entry: "studio_queue.main"
+    ffi: Ffi {
+        symbols: [
+            "AssignProcessToJobObject",
+            "CloseHandle",
+            "CreateJobObjectW",
+            "CreatePipe",
+            "CreateProcessW",
+            "GetExitCodeProcess",
+            "GetStdHandle",
+            "ReadFile",
+            "ResumeThread",
+            "SetHandleInformation",
+            "SetInformationJobObject",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "WriteFile",
+        ]
+    }
+}
