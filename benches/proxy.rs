@@ -47,10 +47,18 @@ fn main() {
         latency(None, &mut out);
         latency(Some(&proxy), &mut out);
     }
-    startup(&proxy, &mut out);
-    handoff(&proxy, &mut out);
-    contention(&proxy, &mut out);
-    footprint(&proxy, &mut out);
+    if wants("startup") {
+        startup(&proxy, &mut out);
+    }
+    if wants("handoff") {
+        handoff(&proxy, &mut out);
+    }
+    if wants("contention") {
+        contention(&proxy, &mut out);
+    }
+    if wants("footprint") {
+        footprint(&proxy, &mut out);
+    }
 
     if args.iter().any(|a| a == "--json") {
         println!("{}", json!({ "label": label, "metrics": out.0 }));
