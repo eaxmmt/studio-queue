@@ -18,3 +18,7 @@ serde_json = "1"
 [[test]]
 name = "mock_studio"
 harness = false
+
+[[bench]]
+name = "proxy"
+harness = false
