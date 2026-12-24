@@ -1,0 +1,196 @@
+/// Who may start and stop Play, and when.
+namespace studio_queue_tests
+
+test "waiting agents get Play in the order they asked" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        let c = Agent.spawn(dir, "agent-C", [])?
+        defer Agent.kill(move c)
+        a.play()?
+        let for_b = b.begin("start_stop_play", PLAY)?
+        pause(180)
+        let for_c = c.begin("start_stop_play", PLAY)?
+        pause(180)
+
+        a.stop()?
+        b.answer(for_b).must_pass()
+        assert c.answer_within(200).is_none()
+        b.stop()?
+        c.answer(for_c).must_pass()
+        c.stop()?
+    }
+}
+
+test "an agent that timed out keeps its place in line" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [("STUDIO_QUEUE_WAIT_MS", "250"), ("STUDIO_QUEUE_RETRY_GRACE_MS", "15000")])?
+        defer Agent.kill(move b)
+        let c = Agent.spawn(dir, "agent-C", [("STUDIO_QUEUE_WAIT_MS", "5000")])?
+        defer Agent.kill(move c)
+        a.play()?
+        b.call("start_stop_play", PLAY)?.must_fail()
+        let for_c = c.begin("start_stop_play", PLAY)?
+        pause(180)
+
+        // A new proxy of the same agent takes over the place, ahead of C.
+        let again = Agent.spawn(dir, "agent-B", [("STUDIO_QUEUE_WAIT_MS", "5000")])?
+        defer Agent.kill(move again)
+        let for_b = again.begin("start_stop_play", PLAY)?
+        pause(180)
+        a.stop()?
+        again.answer(for_b).must_pass()
+        assert c.answer_within(200).is_none()
+        again.stop()?
+        c.answer(for_c).must_pass()
+    }
+}
+
+test "tools that do not touch the place never wait" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        a.play()?
+        let started = std.sys.Clock.now()
+        for tool in ["script_read", "get_best_practices", "list_roblox_studios"] {
+            b.call(tool, r#"{"studio_id":"s1"}"#)?.must_pass()
+        }
+        assert elapsed_ms(started) < 2000
+        a.stop()?
+    }
+}
+
+test "each studio has its own queue" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        a.play()?
+        let started = std.sys.Clock.now()
+        b.call("start_stop_play", r#"{"studio_id":"s2","is_start":true}"#)?.must_pass()
+        assert elapsed_ms(started) < 2000
+    }
+}
+
+test "an idle holder is stopped once somebody waits" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [("STUDIO_QUEUE_IDLE_HOLD_MS", "350")])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [("STUDIO_QUEUE_IDLE_HOLD_MS", "350")])?
+        defer Agent.kill(move b)
+        a.play()?
+        b.play()?
+    }
+}
+
+/// B gets Play after the user stops it in Studio, which then reports `edit` instead of `play`.
+priv fn check_manual_stop(play: str, edit: str) needs { Rig } fails { std.sys.IoError } {
+    let dir = new_dir()?
+    let report = "$dir/studio_state.txt"
+    std.sys.write_text(report, play)?
+    let vars: Vec<(str, str)> = [
+        ("MOCK_STATE_FILE", report.clone()),
+        ("STUDIO_QUEUE_IDLE_HOLD_MS", "60000"),
+        ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "150"),
+    ]
+    let a = Agent.spawn(dir, "agent-A", vars.view_of())?
+    defer Agent.kill(move a)
+    let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+    defer Agent.kill(move b)
+    a.play()?
+    let for_b = b.begin("start_stop_play", PLAY)?
+    std.test.assert_msg(b.answer_within(250).is_none(), "B played beside A")
+    std.sys.write_text(report, edit)?
+    b.answer(for_b).must_pass()
+}
+
+test "a stop by the user in Studio frees it" {
+    provide { std.sys.Host } {
+        check_manual_stop(
+            "- Current Studio Mode: Play\n- Available DataModels: Client, Server", "- Current Studio Mode: Edit",
+        )?
+    }
+}
+
+test "a stop by the user is also seen in a JSON report" {
+    provide { std.sys.Host } {
+        check_manual_stop(
+            r#"{"current_studio_mode": "Play", "available_datamodels": ["Client", "Server"]}"#,
+            r#"{"current_studio_mode": "Edit", "available_datamodels": ["Edit"]}"#,
+        )?
+    }
+}
+
+test "a cancelled wait never reaches Studio" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move b)
+        a.play()?
+        let for_b = b.begin("start_stop_play", PLAY)?
+        pause(180)
+        assert inspect(dir, "s1")?.waiters.len() == 1
+        b.cancel(for_b)?
+        pause(180)
+        assert inspect(dir, "s1")?.waiters.is_empty()
+        a.stop()?
+        assert b.answer_within(250).is_none()
+        assert !calls_in(log).contains("agent-B|start_stop_play")
+    }
+}
+
+test "Play that fails to start leaves the studio free" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_FAIL_PLAY_START", "1")])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        a.call("start_stop_play", PLAY)?.must_fail()
+        assert inspect(dir, "s1")?.holder.is_none()
+        b.play()?
+    }
+}
+
+test "a damaged state file does not block the queue" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        std.sys.write_text("$dir/s1.json", "<<<corrupt json")?
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        a.play()?
+        a.stop()?
+    }
+}
+
+test "an agent cannot stop another agent's Play" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move b)
+        a.play()?
+        let for_b = b.begin("start_stop_play", STOP)?
+        assert b.answer_within(250).is_none()
+        assert !calls_in(log).contains("agent-B|start_stop_play")
+        a.stop()?
+        b.answer(for_b).must_pass()
+    }
+}

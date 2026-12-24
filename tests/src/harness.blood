@@ -1,0 +1,231 @@
+/// Drives a real `studio-queue` process the way an MCP client does.
+namespace studio_queue_tests
+
+pub bundle Rig = { std.sys.Host, std.test.Asserts }
+
+priv const MOCK: str = ".\\mock-studio.exe"
+priv const REPLY_MS: u64 = 10_000
+priv const EXIT_MS: u64 = 10_000
+
+/// The program under test: `STUDIO_QUEUE_TEST_BIN`, or else the build that the README describes.
+priv fn program() -> str needs { Rig } {
+    let path = std.sys.Env.var_non_empty("STUDIO_QUEUE_TEST_BIN") ?? "..\\blood\\studio-queue.exe"
+    for needed in [path.clone(), MOCK] {
+        let found = std.sys.Fs.exists(needed) ?? false
+        std.test.assert_msg(found, "$needed is missing: build it as package.blood describes")
+    }
+    path
+}
+
+/// This process's environment without anything meant for a proxy, and then `vars`.
+priv fn environment(vars: [(str, str)]) -> Vec<str> needs { Rig } {
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        let upper = std.text.ascii_upper_str(name)
+        let ours = upper.starts_with("STUDIO_") || upper.starts_with("MOCK_")
+        if ours || vars.find_index({ v => v.0 == upper }).is_some() { continue }
+        out.push("$name=$value")
+    }
+    for (name, value) in vars { out.push("$name=$value") }
+    out
+}
+
+/// A folder for one test. The test runner deletes it.
+pub fn new_dir() -> str needs { Rig } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+}
+
+/// `studio-queue` with `args`, using the queue in `dir`.
+pub fn command_in(dir: str, args: [str], vars: [(str, str)]) -> std.sys.Command needs { Rig } {
+    let cmd = std.sys.command(program())
+    cmd.args = args.to_vec()
+    let all: Vec<(str, str)> = [("STUDIO_QUEUE_DIR", dir.clone())]
+    for v in vars { all.push(v.clone()) }
+    cmd.env = .Some(environment(all.view_of()))
+    cmd
+}
+
+/// Starts `cmd` in a console of its own, so that Ctrl-C can reach it alone.
+pub fn start(cmd: std.sys.Command) -> std.sys.IoChild needs { Rig } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// Presses Ctrl-C for the process `pid`, which must have a console of its own.
+pub fn press_ctrl_c(pid: u32) needs { Rig } fails { std.sys.IoError } {
+    let cmd = std.sys.command(MOCK)
+    cmd.args = ["--ctrl-c", "$pid"]
+    let sent = std.sys.Process.run_status(cmd)?.status
+    std.test.assert_msg(sent == .Code(0), "could not send Ctrl-C")
+}
+
+pub fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+// Agents
+
+/// A proxy's response to one request.
+pub struct Answer { id: u64, is_error: bool, text: str, raw: str }
+
+priv fn Answer.of(doc: std.json.Doc) -> Answer {
+    let out = Answer { id: 0, is_error: false, text: "", raw: doc.encode() }
+    if doc.root().get("id") is .Some(id) { out.id = id.as_u64() ?? 0 }
+    let .Some(result) = doc.root().get("result") else { return Answer { is_error: true, ..out } }
+    out.is_error = is_true(result, "isError")
+    let .Some(content) = result.get("content") else { return out }
+    let each = content.elems()
+    while each.next(content) is .Some(item) {
+        let text = text_at(item, "text")
+        if !text.is_empty() { out.text.push("$text\n") }
+    }
+    out
+}
+
+/// A proxy and the client end of its pipes.
+pub linear struct Agent { child: std.sys.IoChild, lines: Lines, last_id: u64 }
+
+/// Starts a proxy for `owner` in front of a fake Studio.
+pub fn Agent.spawn(dir: str, owner: str, vars: [(str, str)]) -> Agent needs { Rig } fails { std.sys.IoError } {
+    let all: Vec<(str, str)> = [
+        ("STUDIO_QUEUE_OWNER", owner.clone()),
+        ("STUDIO_QUEUE_CHILD_CMD", MOCK),
+        ("STUDIO_QUEUE_CHILD_ARGS", "[\"--serve\"]"),
+        ("MOCK_TAG", owner.clone()),
+    ]
+    for v in vars { all.push(v.clone()) }
+    let child = start(command_in(dir, [], all.view_of()))?
+    Agent { child: move child, lines: Lines {}, last_id: 0 }
+}
+
+pub fn Agent.pid(a: Agent) -> u32 { a.child.pid() }
+
+/// Sends a request and returns its id.
+pub fn Agent.request(mut a: Agent, method: str, params: str) -> u64 fails { std.sys.IoError } {
+    a.last_id += 1
+    a.child.write_all("{\"jsonrpc\":\"2.0\",\"id\":${a.last_id},\"method\":\"$method\",\"params\":$params}\n")?
+    a.last_id
+}
+
+/// Calls `tool` without waiting for its answer.
+pub fn Agent.begin(mut a: Agent, tool: str, args: str) -> u64 fails { std.sys.IoError } {
+    a.request("tools/call", "{\"name\":\"$tool\",\"arguments\":$args}")?
+}
+
+pub fn Agent.cancel(mut a: Agent, id: u64) fails { std.sys.IoError } {
+    a.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}\n")?
+}
+
+/// The next answer, if one comes within `ms`.
+pub fn Agent.answer_within(mut a: Agent, ms: u64) -> Option<Answer> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        while a.lines.next() is .Some(line) { if parse_line(line) is .Some(doc) { return .Some(Answer.of(doc)) } }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        // Zero is a closed pipe.
+        if (a.child.read_stdout_within(mut a.lines.buf, deadline - now) ?? 0) == 0 { return .None }
+    }
+    .None
+}
+
+/// The answer to request `id`, which must be the next one.
+pub fn Agent.answer(mut a: Agent, id: u64) -> Answer needs { Rig } {
+    let .Some(got) = a.answer_within(REPLY_MS) else {
+        std.test.fail_msg("no answer to request $id")
+        return Answer { id, is_error: true, text: "", raw: "" }
+    }
+    std.test.assert_eq("answered request", got.id, id)
+    got
+}
+
+pub fn Agent.call(mut a: Agent, tool: str, args: str) -> Answer needs { Rig } fails { std.sys.IoError } {
+    let id = a.begin(tool, args)?
+    a.answer(id)
+}
+
+/// Waits until the proxy and its Studio run, so that starting them does not count in a measurement.
+pub fn Agent.warm_up(mut a: Agent) needs { Rig } fails { std.sys.IoError } {
+    let id = a.request("ping", "{}")?
+    let _ = a.answer(id)
+}
+
+pub const PLAY: str = r#"{"studio_id":"s1","is_start":true}"#
+pub const STOP: str = r#"{"studio_id":"s1","is_start":false}"#
+
+pub fn Agent.play(mut a: Agent) needs { Rig } fails { std.sys.IoError } { a.call("start_stop_play", PLAY)?.must_pass() }
+
+pub fn Agent.stop(mut a: Agent) needs { Rig } fails { std.sys.IoError } { a.call("start_stop_play", STOP)?.must_pass() }
+
+/// Closes the proxy's input, as a client that is done does, and waits for it to end by itself.
+pub fn Agent.hang_up(move a: Agent) needs { Rig } fails { std.sys.IoError } {
+    let Agent { child, lines: _, last_id: _ } = move a
+    child.close_stdin()
+    let ended = try child.wait_within(EXIT_MS * 1_000_000)
+    child.abort()
+    std.test.assert_msg(ended? == .Some(.Code(0)), "the proxy did not end well after its input closed")
+}
+
+/// Ends the proxy at once, without letting it clean up.
+pub fn Agent.kill(move a: Agent) needs { std.sys.Process } {
+    let Agent { child, lines: _, last_id: _ } = move a
+    child.abort()
+}
+
+pub fn Answer.must_pass(a: Answer) needs { Rig } { std.test.assert_msg(!a.is_error, "refused: ${a.raw}") }
+
+pub fn Answer.must_fail(a: Answer) needs { Rig } { std.test.assert_msg(a.is_error, "accepted: ${a.raw}") }
+
+// The queue and the fake Studio, seen from outside
+
+/// The parts of a queue's state that the scenarios check.
+@derive(std.Json)
+pub struct QueueView {
+    @std.Json(default: true) holder: Option<HolderView>,
+    waiters: Vec<WaiterView>,
+    active_edits: Vec<std.json.Value>,
+    active_ops: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+pub struct HolderView { owner_id: str, pid: u32, kind: str, play_active: bool, needs_recovery: bool }
+
+@derive(std.Json)
+pub struct WaiterView { owner_id: str, @std.Json(default: true) timed_out_at_ms: Option<u64> }
+
+pub fn inspect(dir: str, studio: str) -> QueueView needs { Rig } fails { std.sys.IoError, std.json.Bad } {
+    inspect_with(dir, studio, [])?
+}
+
+pub fn inspect_with(dir: str, studio: str, vars: [(str, str)]) -> QueueView
+    needs { Rig } fails { std.sys.IoError, std.json.Bad }
+{
+    let out = std.sys.Process.run_status(command_in(dir, ["status", "--json", "--studio", studio.clone()], vars))?
+    let states = std.json.decode<Vec<QueueView>>(out.stdout)?
+    std.test.assert_eq("queues listed", states.len(), 1)
+    states[0].clone()
+}
+
+/// Waits until somebody holds `studio`, with Play running if `active`.
+pub fn wait_for_holder(dir: str, studio: str, active: bool) -> HolderView
+    needs { Rig } fails { std.sys.IoError, std.json.Bad }
+{
+    let started = std.sys.Clock.now()
+    while true {
+        if inspect(dir, studio)?.holder is .Some(h) { if h.play_active || !active { return h.clone() } }
+        std.test.assert_msg(elapsed_ms(started) < REPLY_MS, "nobody took $studio")
+        pause(15)
+    }
+    HolderView { owner_id: "", pid: 0, kind: "", play_active: false, needs_recovery: false }
+}
+
+/// Everything the fake Studio saw that the queue should have prevented.
+pub fn assert_no_violations(shared: str) needs { Rig } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = std.json.decode<StudioState>(std.sys.Fs.read_text(shared)?)?
+    std.test.assert_eq("violations", std.text.join(state.violations, " "), "")
+}
+
+/// The fake Studio's log, or `""` if it was never called.
+pub fn calls_in(log: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(log) ?? "" }
