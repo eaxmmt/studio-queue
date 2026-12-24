@@ -4,3 +4,4 @@
 Thumbs.db
 .blood/
 /blood/*.exe
+/tests/*.exe

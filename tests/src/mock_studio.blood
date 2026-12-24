@@ -1,0 +1,241 @@
+/// A stand-in for Roblox Studio's MCP server, which misbehaves as `MOCK_*` variables tell it to.
+namespace studio_queue_tests
+
+@derive(std.Json)
+priv struct MockEdit { studio: str, tag: str, target: str }
+
+@derive(std.Json)
+priv struct MockOp { studio: str, tag: str }
+
+/// What is going on in the fake Studio. The proxies of one test share it through a file, so that
+/// anything the queue should have prevented ends up in `violations`.
+@derive(std.Json)
+priv struct StudioState {
+    playing: Vec<str> = [],
+    edits: Vec<MockEdit> = [],
+    ops: Vec<MockOp> = [],
+    violations: Vec<str> = [],
+}
+
+priv struct Mock {
+    tag: str,
+    log_file: str,
+    /// Replaces the answer to `get_studio_state`.
+    state_file: str,
+    shared_file: str,
+    fail_play_start: bool,
+    /// Play cannot be stopped while this file exists.
+    fail_play_stop_file: str,
+    edit_delay_ms: i64,
+    op_delay_ms: i64,
+    /// Used without a `shared_file`.
+    local: StudioState = StudioState {},
+}
+
+priv fn mock_ms(name: str) -> i64 needs { std.sys.Env } {
+    (std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? 0).to_i64()
+}
+
+priv fn Mock.from_env() -> Mock needs { std.sys.Env } {
+    Mock {
+        tag: std.sys.Env.var("MOCK_TAG") ?? "mock",
+        log_file: std.sys.Env.var("MOCK_LOG_FILE") ?? "",
+        state_file: std.sys.Env.var("MOCK_STATE_FILE") ?? "",
+        shared_file: std.sys.Env.var("MOCK_SHARED_STATE_FILE") ?? "",
+        fail_play_start: (std.sys.Env.var("MOCK_FAIL_PLAY_START") ?? "") == "1",
+        fail_play_stop_file: std.sys.Env.var("MOCK_FAIL_PLAY_STOP_FILE") ?? "",
+        edit_delay_ms: mock_ms("MOCK_EDIT_DELAY_MS"),
+        op_delay_ms: mock_ms("MOCK_RUNTIME_OP_DELAY_MS"),
+    }
+}
+
+bundle MockIo = { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+
+/// Runs `f` on the Studio that this mock plays, under the lock of its file if it has one.
+priv fn Mock.studio<R>(mut m: Mock, f: |mut StudioState| -> R from { f }) -> R
+    needs { MockIo } fails { std.sys.IoError }
+{
+    if m.shared_file.is_empty() { return f(mut m.local) }
+    let lock = std.sys.Fs.open("${m.shared_file}.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let raw = std.sys.Fs.read_text(m.shared_file) ?? ""
+    let state = try { std.json.decode<StudioState>(raw)? } catch { std.json.Bad { .. } => StudioState {} }
+    let result = f(mut state)
+    std.sys.write_text(m.shared_file, std.json.encode(state))?
+    result
+}
+
+priv fn Mock.log_call(m: Mock, tool: str, args: str) needs { MockIo } fails { std.sys.IoError } {
+    if m.log_file.is_empty() { return }
+    let fd = std.sys.Fs.open(m.log_file, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${m.tag}|$tool|$args\n")?
+}
+
+priv fn mock_reply(text: str, is_error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$is_error}"
+}
+
+priv fn begin_play(mut s: StudioState, tag: str, studio: str) {
+    if s.playing.contains(studio) { s.violations.push("$tag:start_play_while_already_playing:$studio") }
+    if s.edits.find_index({ e => e.studio == studio }).is_some() {
+        s.violations.push("$tag:start_play_during_active_edit:$studio")
+    }
+    if s.ops.find_index({ o => o.studio == studio }).is_some() {
+        s.violations.push("$tag:start_play_during_active_op:$studio")
+    }
+    s.playing.push(studio.clone())
+}
+
+priv fn end_play(mut s: StudioState, studio: str) { s.playing.retain { p => p != studio } }
+
+priv fn Mock.start_stop_play(mut m: Mock, studio: str, start: bool) -> str needs { MockIo } fails { std.sys.IoError } {
+    if start && m.fail_play_start { return mock_reply("Studio failed to start play mode", true) }
+    if !start && !m.fail_play_stop_file.is_empty() && (std.sys.Fs.exists(m.fail_play_stop_file) ?? false) {
+        return mock_reply("Studio failed to stop play mode", true)
+    }
+    let tag = m.tag.clone()
+    m.studio { mut s => if start { begin_play(mut s, tag, studio) } else { end_play(mut s, studio) } }?
+    mock_reply(if start { "Play started" } else { "Play stopped" }, false)
+}
+
+priv fn begin_edit(mut s: StudioState, tag: str, studio: str, target: str) {
+    if s.playing.contains(studio) { s.violations.push("$tag:edit_during_play:$studio:$target") }
+    let clash = s.edits.find_index({ e =>
+        e.studio == studio && (e.target.is_empty() || target.is_empty() || e.target == target)
+    })
+    if clash.is_some() { s.violations.push("$tag:conflicting_concurrent_edits:$studio:$target") }
+    s.edits.push(MockEdit { studio: studio.clone(), tag: tag.clone(), target: target.clone() })
+}
+
+priv fn end_edit(mut s: StudioState, tag: str, studio: str, target: str) {
+    let mine = s.edits.find_index({ e => e.studio == studio && e.tag == tag && e.target == target })
+    if mine is .Some(i) { let _ = s.edits.try_remove(i) }
+}
+
+/// Edits `target`, or all of the place if it is `""`.
+priv fn Mock.edit(mut m: Mock, studio: str, target: str) needs { MockIo } fails { std.sys.IoError } {
+    let tag = m.tag.clone()
+    m.studio { mut s => begin_edit(mut s, tag, studio, target) }?
+    std.sys.Clock.sleep(std.time.millis(m.edit_delay_ms))
+    m.studio { mut s => end_edit(mut s, tag, studio, target) }?
+}
+
+priv fn end_capture(mut s: StudioState, tag: str, studio: str) {
+    let mine = s.ops.find_index({ o => o.studio == studio && o.tag == tag })
+    if mine is .Some(i) { let _ = s.ops.try_remove(i) }
+}
+
+priv fn Mock.capture(mut m: Mock, studio: str) -> str needs { MockIo } fails { std.sys.IoError } {
+    let tag = m.tag.clone()
+    m.studio { mut s => s.ops.push(MockOp { studio: studio.clone(), tag: tag.clone() }) }?
+    std.sys.Clock.sleep(std.time.millis(m.op_delay_ms))
+    m.studio { mut s => end_capture(mut s, tag, studio) }?
+    r#"{"content":[{"type":"text","text":"Captured screenshot"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"isError":false}"#
+}
+
+priv fn Mock.studio_state(mut m: Mock, studio: str) -> str needs { MockIo } fails { std.sys.IoError } {
+    // The test may be replacing the file right now; it says "Play" until then.
+    let playing = "- Current Studio Mode: Play\n- Available DataModels: Client, Server"
+    if !m.state_file.is_empty() { return std.sys.Fs.read_text(m.state_file) ?? playing }
+    let in_play = m.studio { mut s => s.playing.contains(studio) }?
+    if in_play { playing } else { "- Current Studio Mode: Edit" }
+}
+
+/// One spelling for each script path. The queue has its own version of this, which is under test.
+priv fn script_name(path: str) -> str {
+    let dotted = std.text.ascii_lower_str(path.trim().replace("\\", ".").replace("/", "."))
+    if dotted.starts_with("game.") { "${dotted[5..]}" } else { dotted }
+}
+
+priv const MOCK_CONSOLE: str = "Info: Booted\nWarn: Minor warning\nError: Attempt to index nil\nError: Attempt to index nil\n"
+
+/// The result of one `tools/call`.
+priv fn Mock.call(mut m: Mock, tool: str, args: std.json.DocNode) -> str needs { MockIo } fails { std.sys.IoError } {
+    m.log_call(tool, args.encode())?
+    let studio = text_at(args, "studio_id")
+    match tool {
+        "start_stop_play" => m.start_stop_play(studio, is_true(args, "is_start"))?,
+        "execute_luau" => {
+            if text_at(args, "datamodel_type") == "Edit" { m.edit(studio, "")? }
+            let code = text_at(args, "code")
+            let failed = code.contains("FAIL_LUAU")
+            mock_reply(if failed { "Luau runtime error: FAIL_LUAU" } else { "ok: $code" }, failed)
+        }
+        "multi_edit" => {
+            m.edit(studio, script_name(text_at(args, "file_path")))?
+            mock_reply("Edit applied", false)
+        }
+        "subagent" => {
+            std.sys.Clock.sleep(std.time.millis(m.op_delay_ms))
+            mock_reply("done", false)
+        }
+        "screen_capture" => m.capture(studio)?,
+        "get_console_output" => mock_reply(MOCK_CONSOLE, false),
+        "get_studio_state" => mock_reply(m.studio_state(studio)?, false),
+        _ => mock_reply("ok:$tool", false),
+    }
+}
+
+priv const MOCK_TOOLS: str = "start_stop_play execute_luau screen_capture get_console_output get_studio_state multi_edit script_read get_best_practices list_roblox_studios"
+
+/// The result for `request`, or `None` for a notification.
+priv fn Mock.answer(mut m: Mock, request: std.json.DocNode) -> Option<str> needs { MockIo } fails { std.sys.IoError } {
+    if request.get("id").is_none() { return .None }
+    let result = match text_at(request, "method") {
+        "initialize" => r#"{"protocolVersion":"2024-11-05","serverInfo":{"name":"mock-studio","version":"0.1.0"},"capabilities":{"tools":{}}}"#,
+        "tools/list" => {
+            let tools = [r#"{"name":"$name","inputSchema":{"type":"object"}}"#.replace("$name", name) for name in MOCK_TOOLS.split(" ")]
+            "{\"tools\":[${std.text.join(tools, ",")}]}"
+        }
+        "tools/call" => {
+            let .Some(params) = request.get("params") else { return .Some("{}") }
+            let .Some(args) = params.get("arguments") else { return .Some("{}") }
+            m.call(text_at(params, "name"), args)?
+        }
+        _ => "{}",
+    }
+    .Some(result)
+}
+
+priv fn Mock.serve(mut m: Mock) needs { MockIo } fails { std.sys.IoError } {
+    let lines = Lines {}
+    while std.sys.Stdio.read_in(mut lines.buf)? > 0 {
+        while lines.next() is .Some(line) {
+            let .Some(doc) = parse_line(line) else { continue }
+            let request = doc.root()
+            let .Some(id) = request.get("id") else { continue }
+            let .Some(result) = m.answer(request)? else { continue }
+            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result}\n")?
+        }
+    }
+}
+
+priv fn serve_mock() -> u8 needs { std.sys.Host } {
+    let mock = Mock.from_env()
+    mock.serve() catch {
+        e => {
+            std.sys.Stdio.eprintln("[mock-studio] $e")
+            return 1
+        }
+    }
+    0
+}
+
+namespace studio_queue_tests.mock
+
+/// Serves with `--serve` or `MOCK_SERVE`; `--ctrl-c <pid>` presses Ctrl-C for another process.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { studio_queue_tests.Kernel32 } {
+        if args.len() == 2 && args[0] == "--ctrl-c" {
+            if studio_queue_tests.send_ctrl_c((std.num.parse_u64(args[1]) ?? 0).to_u32()) { 0 } else { 1 }
+        } else if args.contains("--serve") || std.sys.Env.var("MOCK_SERVE").is_some() {
+            studio_queue_tests.serve_mock()
+        } else {
+            std.sys.Stdio.eprintln("usage: mock-studio --serve | --ctrl-c <pid>")
+            2
+        }
+    }
+}

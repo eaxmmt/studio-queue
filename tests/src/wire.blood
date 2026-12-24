@@ -1,0 +1,39 @@
+/// Newline-delimited JSON, as the proxy and Studio exchange it.
+namespace studio_queue_tests
+
+/// Splits what is read into `buf` into lines.
+pub struct Lines { buf: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// The next complete line, without its line end.
+pub fn Lines.next(mut l: Lines) -> Option<Vec<u8>> {
+    let size = l.buf.len()
+    let at = std.bytes.find_byte(l.buf.view_of(), 0, size, '\n')
+    if at == size { return .None }
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(l.buf.view_of()[0u64..at])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(l.buf.view_of()[at + 1..size])
+    l.buf = move rest
+    .Some(line.view_of().to_vec())
+}
+
+/// The JSON document in `line`, if it is one.
+pub fn parse_line(line: [u8]) -> Option<std.json.Doc> {
+    let doc = std.json.Doc.new()
+    if (try doc.parse_bytes_into(line)).is_err() { return .None }
+    .Some(move doc)
+}
+
+pub fn quote(text: str) -> str { std.json.encode<str>(text) }
+
+/// The string at `key`, or `""`.
+pub fn text_at(node: std.json.DocNode, key: str) -> str {
+    let .Some(value) = node.get(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+/// Whether `key` is `true`.
+pub fn is_true(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    value.as_bool() ?? false
+}

@@ -1,0 +1,27 @@
+/// The kernel32 calls that `std.sys` does not offer.
+namespace studio_queue_tests
+
+@derive(Copy)
+@repr(transparent)
+priv struct ConsoleHandler { priv addr: u64 }
+
+pub shareable extern service Kernel32 {
+    priv fn free_console() -> i32 = "FreeConsole";
+    priv fn attach_console(pid: u32) -> i32 = "AttachConsole";
+    priv fn set_console_ctrl_handler(handler: Option<ConsoleHandler>, add: i32) -> i32 = "SetConsoleCtrlHandler";
+    priv fn generate_console_ctrl_event(event: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent";
+}
+
+/// Presses Ctrl-C in the console of process `pid`. This process loses its own console.
+pub fn send_ctrl_c(pid: u32) -> bool needs { Kernel32, std.sys.Clock } {
+    let _ = Kernel32.free_console()
+    if Kernel32.attach_console(pid) == 0 { return false }
+    if Kernel32.set_console_ctrl_handler(.None, 1) == 0 { return false }
+    if Kernel32.generate_console_ctrl_event(0, 0) == 0 { return false }
+    // The console delivers the event while its sender is still attached.
+    std.sys.Clock.sleep(std.time.millis(300))
+    true
+}
+
+/// Some shells make their children ignore Ctrl-C, which a spawned `studio-queue` would inherit.
+pub fn allow_ctrl_c_in_children() needs { Kernel32 } { let _ = Kernel32.set_console_ctrl_handler(.None, 0) }
