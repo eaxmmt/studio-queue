@@ -223,6 +223,15 @@ pub fn wait_for_holder(dir: str, studio: str, active: bool) -> HolderView
     HolderView { owner_id: "", pid: 0, kind: "", play_active: false, needs_recovery: false }
 }
 
+/// Waits until `count` agents stand in line for `s1`.
+pub fn wait_for_line(dir: str, count: u64) needs { Rig } fails { std.sys.IoError, std.json.Bad } {
+    let started = std.sys.Clock.now()
+    while inspect(dir, "s1")?.waiters.len() != count {
+        std.test.assert_msg(elapsed_ms(started) < REPLY_MS, "the line never had $count agents")
+        pause(5)
+    }
+}
+
 /// Everything the fake Studio saw that the queue should have prevented.
 pub fn assert_no_violations(shared: str) needs { Rig } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = std.json.decode<StudioState>(std.sys.Fs.read_text(shared)?)?

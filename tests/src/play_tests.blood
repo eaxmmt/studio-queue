@@ -1,6 +1,23 @@
 /// Who may start and stop Play, and when.
 namespace studio_queue_tests
 
+/// Lets `first` and then `second` queue behind `holder`, and checks that they play in that order.
+priv fn check_order(dir: str, mut holder: Agent, mut first: Agent, mut second: Agent)
+    needs { Rig } fails { std.sys.IoError, std.json.Bad }
+{
+    holder.play()?
+    let early = first.begin("start_stop_play", PLAY)?
+    wait_for_line(dir, 1)?
+    let late = second.begin("start_stop_play", PLAY)?
+    wait_for_line(dir, 2)?
+    holder.stop()?
+    first.answer(early).must_pass()
+    std.test.assert_msg(second.answer_within(20).is_none(), "two agents play at once")
+    first.stop()?
+    second.answer(late).must_pass()
+    second.stop()?
+}
+
 test "waiting agents get Play in the order they asked" {
     provide { std.sys.Host } {
         let dir = new_dir()?
@@ -10,18 +27,11 @@ test "waiting agents get Play in the order they asked" {
         defer Agent.kill(move b)
         let c = Agent.spawn(dir, "agent-C", [])?
         defer Agent.kill(move c)
-        a.play()?
-        let for_b = b.begin("start_stop_play", PLAY)?
-        pause(180)
-        let for_c = c.begin("start_stop_play", PLAY)?
-        pause(180)
-
-        a.stop()?
-        b.answer(for_b).must_pass()
-        assert c.answer_within(200).is_none()
-        b.stop()?
-        c.answer(for_c).must_pass()
-        c.stop()?
+        // Without a queue, the right one would often win by chance.
+        for _ in 0..5 {
+            check_order(dir, mut a, mut b, mut c)?
+            check_order(dir, mut a, mut c, mut b)?
+        }
     }
 }
 
@@ -83,15 +93,19 @@ test "each studio has its own queue" {
     }
 }
 
-test "an idle holder is stopped once somebody waits" {
+test "an idle holder stops its own Play once somebody waits" {
     provide { std.sys.Host } {
         let dir = new_dir()?
-        let a = Agent.spawn(dir, "agent-A", [("STUDIO_QUEUE_IDLE_HOLD_MS", "350")])?
+        let log = "$dir/calls.log"
+        let vars: Vec<(str, str)> = [("STUDIO_QUEUE_IDLE_HOLD_MS", "350"), ("MOCK_LOG_FILE", log.clone())]
+        let a = Agent.spawn(dir, "agent-A", vars.view_of())?
         defer Agent.kill(move a)
-        let b = Agent.spawn(dir, "agent-B", [("STUDIO_QUEUE_IDLE_HOLD_MS", "350")])?
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
         defer Agent.kill(move b)
         a.play()?
         b.play()?
+        // B would stop it later, had A not.
+        assert calls_in(log).lines().filter({ l => l.starts_with("agent-A|start_stop_play|") }).len() == 2
     }
 }
 
