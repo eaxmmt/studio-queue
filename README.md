@@ -9,7 +9,7 @@ A Rust library and standalone MCP stdio proxy that coordinates multiple AI agent
 - **Atomic `playtest` tool** injected into `tools/list` that starts Play mode, runs steps (`luau`, `wait`, `screenshot`, `console`, `keyboard`, `mouse`, `navigate`), filters/deduplicates console output while preserving Luau stack traces, preserves screenshot images, and always stops Play mode on error or cancellation.
 - **Edit protection**: atomically tracks active edits, waits for other agents' in-flight edits to settle before starting Play mode, blocks other agents from stopping an active playtest, and surfaces a concise notice of recent edits by other agents.
 - **Self-healing**: cleans up dead PIDs, stops Play mode on graceful proxy shutdown, auto-stops idle manual Play holders when another agent is waiting, and detects manual stops in Studio via `get_studio_state`.
-- **Embeddable Rust library** for desktop apps like **Roade** to inspect and control queues (`inspect`, `list_studios`, `promote_waiter`, `remove_waiter`, `force_clear_holder`).
+- **Embeddable Rust library** for desktop apps to inspect and control queues (`inspect`, `list_studios`, `promote_waiter`, `remove_waiter`, `force_clear_holder`).
 
 ## Build & Install
 
@@ -53,7 +53,3 @@ studio-queue doctor                                  # Check Roblox MCP setup & 
 ### Windows discovery
 
 On Windows, both `proxy` and `doctor` prefer `Roblox/mcp.bat` under `LOCALAPPDATA` when present, and otherwise fall back to the most recently modified `Versions/*/StudioMCP.exe`.
-
----
-
-`studio-queue` is built to power Lemonade, an agentic development environment for building  games with AI.
