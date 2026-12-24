@@ -3,7 +3,7 @@ namespace studio_queue_tests
 
 pub bundle Rig = { std.sys.Host, std.test.Asserts }
 
-priv const MOCK: str = ".\\mock-studio.exe"
+priv const MOCK: str = ".\\test-tools.exe"
 priv const REPLY_MS: u64 = 10_000
 priv const EXIT_MS: u64 = 10_000
 
@@ -15,19 +15,6 @@ priv fn program() -> str needs { Rig } {
         std.test.assert_msg(found, "$needed is missing: build it as package.blood describes")
     }
     path
-}
-
-/// This process's environment without anything meant for a proxy, and then `vars`.
-priv fn environment(vars: [(str, str)]) -> Vec<str> needs { Rig } {
-    let out: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() {
-        let upper = std.text.ascii_upper_str(name)
-        let ours = upper.starts_with("STUDIO_") || upper.starts_with("MOCK_")
-        if ours || vars.find_index({ v => v.0 == upper }).is_some() { continue }
-        out.push("$name=$value")
-    }
-    for (name, value) in vars { out.push("$name=$value") }
-    out
 }
 
 /// A folder for one test. The test runner deletes it.
@@ -53,6 +40,9 @@ pub fn start(cmd: std.sys.Command) -> std.sys.IoChild needs { Rig } fails { std.
     std.sys.spawn_io(cmd, options)?
 }
 
+/// Some shells make their children ignore Ctrl-C, which a spawned `studio-queue` would inherit.
+pub fn allow_ctrl_c_in_children() needs { Kernel32 } { let _ = Kernel32.set_console_ctrl_handler(.None, 0) }
+
 /// Presses Ctrl-C for the process `pid`, which must have a console of its own.
 pub fn press_ctrl_c(pid: u32) needs { Rig } fails { std.sys.IoError } {
     let cmd = std.sys.command(MOCK)
@@ -62,8 +52,6 @@ pub fn press_ctrl_c(pid: u32) needs { Rig } fails { std.sys.IoError } {
 }
 
 pub fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
-
-pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
 
 // Agents
 
@@ -151,9 +139,6 @@ pub fn Agent.warm_up(mut a: Agent) needs { Rig } fails { std.sys.IoError } {
     let id = a.request("ping", "{}")?
     let _ = a.answer(id)
 }
-
-pub const PLAY: str = r#"{"studio_id":"s1","is_start":true}"#
-pub const STOP: str = r#"{"studio_id":"s1","is_start":false}"#
 
 pub fn Agent.play(mut a: Agent) needs { Rig } fails { std.sys.IoError } { a.call("start_stop_play", PLAY)?.must_pass() }
 

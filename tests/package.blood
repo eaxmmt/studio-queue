@@ -1,19 +1,23 @@
 /// End-to-end tests for the program in `../blood`, driven over stdio like an MCP client drives it.
 ///
-/// Build it as the README describes, then build the fake Studio and run the tests from here:
+/// Build it as the README describes, then build the fake Studio and run the tests in this folder:
 ///
-///     blood build --release -o mock-studio.exe
+///     blood build --release -o test-tools.exe
 ///     blood test
 Package {
     name: "studio_queue_tests"
     version: "0.1.0"
     src: "src"
-    entry: "studio_queue_tests.mock.main"
+    entry: "studio_queue_tests.main"
     ffi: Ffi {
         symbols: [
             "AttachConsole",
+            "CloseHandle",
             "FreeConsole",
             "GenerateConsoleCtrlEvent",
+            "GetProcessTimes",
+            "K32GetProcessMemoryInfo",
+            "OpenProcess",
             "SetConsoleCtrlHandler",
         ]
     }

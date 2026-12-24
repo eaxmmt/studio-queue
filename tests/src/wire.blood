@@ -1,20 +1,26 @@
 /// Newline-delimited JSON, as the proxy and Studio exchange it.
 namespace studio_queue_tests
 
-/// Splits what is read into `buf` into lines.
-pub struct Lines { buf: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// Splits what is read into `buf` into lines. Nothing before `seen` is an unread line end.
+pub struct Lines { buf: std.bytes.Bytes = std.bytes.Bytes.new(), priv start: u64 = 0, priv seen: u64 = 0 }
 
 /// The next complete line, without its line end.
 pub fn Lines.next(mut l: Lines) -> Option<Vec<u8>> {
     let size = l.buf.len()
-    let at = std.bytes.find_byte(l.buf.view_of(), 0, size, '\n')
-    if at == size { return .None }
-    let line = std.bytes.Bytes.new()
-    line.push_bytes(l.buf.view_of()[0u64..at])
-    let rest = std.bytes.Bytes.new()
-    rest.push_bytes(l.buf.view_of()[at + 1..size])
-    l.buf = move rest
-    .Some(line.view_of().to_vec())
+    let at = std.bytes.find_byte(l.buf.view_of(), l.seen, size, '\n')
+    if at == size {
+        l.seen = size
+        if l.start == size {
+            l.buf.clear()
+            l.start = 0
+            l.seen = 0
+        }
+        return .None
+    }
+    let line = l.buf.view_of()[l.start..at].to_vec()
+    l.start = at + 1
+    l.seen = at + 1
+    .Some(move line)
 }
 
 /// The JSON document in `line`, if it is one.
@@ -37,3 +43,24 @@ pub fn is_true(node: std.json.DocNode, key: str) -> bool {
     let .Some(value) = node.get(key) else { return false }
     value.as_bool() ?? false
 }
+
+/// The arguments that start and stop Play in the studio `s1`.
+pub const PLAY: str = r#"{"studio_id":"s1","is_start":true}"#
+pub const STOP: str = r#"{"studio_id":"s1","is_start":false}"#
+
+// What both the tests and the benchmark need to run a proxy
+
+/// This process's environment without anything meant for a proxy, and then `vars`.
+pub fn environment(vars: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        let upper = std.text.ascii_upper_str(name)
+        let ours = upper.starts_with("STUDIO_") || upper.starts_with("MOCK_")
+        if ours || vars.find_index({ v => v.0 == upper }).is_some() { continue }
+        out.push("$name=$value")
+    }
+    for (name, value) in vars { out.push("$name=$value") }
+    out
+}
+
+pub fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }

@@ -10,6 +10,10 @@ pub shareable extern service Kernel32 {
     priv fn attach_console(pid: u32) -> i32 = "AttachConsole";
     priv fn set_console_ctrl_handler(handler: Option<ConsoleHandler>, add: i32) -> i32 = "SetConsoleCtrlHandler";
     priv fn generate_console_ctrl_event(event: u32, group: u32) -> i32 = "GenerateConsoleCtrlEvent";
+    priv fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    priv fn get_process_times(process: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    priv fn get_process_memory_info(process: u64, @ptr mut counters: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo";
 }
 
 /// Presses Ctrl-C in the console of process `pid`. This process loses its own console.
@@ -23,5 +27,29 @@ pub fn send_ctrl_c(pid: u32) -> bool needs { Kernel32, std.sys.Clock } {
     true
 }
 
-/// Some shells make their children ignore Ctrl-C, which a spawned `studio-queue` would inherit.
-pub fn allow_ctrl_c_in_children() needs { Kernel32 } { let _ = Kernel32.set_console_ctrl_handler(.None, 0) }
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000
+
+/// What a process has used so far.
+@derive(Copy)
+pub struct Usage { cpu_ms: f64, private_mb: f64 }
+
+pub fn usage_of(pid: u32) -> Option<Usage> needs { Kernel32 } {
+    let process = Kernel32.open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if process == 0 { return .None }
+    let created: u64 = 0
+    let ended: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    let timed = Kernel32.get_process_times(process, mut created, mut ended, mut kernel, mut user)
+    // PROCESS_MEMORY_COUNTERS_EX: two u32, eight sizes, then PrivateUsage.
+    let counters = Vec.filled(10u64, 0u64)
+    counters[0] = 80
+    let measured = {
+        let all: [u64] = counters.slice_mut(0u64, 10u64)
+        Kernel32.get_process_memory_info(process, mut all, 80)
+    }
+    let _ = Kernel32.close_handle(process)
+    if timed == 0 || measured == 0 { return .None }
+    // Times are in units of 100 ns.
+    .Some(Usage { cpu_ms: (kernel + user).to_f64() / 10_000.0, private_mb: counters[9].to_f64() / 1_048_576.0 })
+}

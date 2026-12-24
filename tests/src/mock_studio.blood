@@ -212,30 +212,8 @@ priv fn Mock.serve(mut m: Mock) needs { MockIo } fails { std.sys.IoError } {
     }
 }
 
-priv fn serve_mock() -> u8 needs { std.sys.Host } {
+/// Plays Studio until the client closes the input.
+pub fn serve_mock() needs { std.sys.Env, MockIo } fails { std.sys.IoError } {
     let mock = Mock.from_env()
-    mock.serve() catch {
-        e => {
-            std.sys.Stdio.eprintln("[mock-studio] $e")
-            return 1
-        }
-    }
-    0
-}
-
-namespace studio_queue_tests.mock
-
-/// Serves with `--serve` or `MOCK_SERVE`; `--ctrl-c <pid>` presses Ctrl-C for another process.
-pub fn main() -> u8 needs { std.sys.Host } {
-    let args = std.os.args()
-    provide { studio_queue_tests.Kernel32 } {
-        if args.len() == 2 && args[0] == "--ctrl-c" {
-            if studio_queue_tests.send_ctrl_c((std.num.parse_u64(args[1]) ?? 0).to_u32()) { 0 } else { 1 }
-        } else if args.contains("--serve") || std.sys.Env.var("MOCK_SERVE").is_some() {
-            studio_queue_tests.serve_mock()
-        } else {
-            std.sys.Stdio.eprintln("usage: mock-studio --serve | --ctrl-c <pid>")
-            2
-        }
-    }
+    mock.serve()?
 }

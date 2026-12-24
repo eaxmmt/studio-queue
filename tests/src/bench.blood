@@ -1,0 +1,274 @@
+/// Black-box benchmark for a `studio-queue` build.
+///
+/// It drives the proxy over stdio as an MCP client does, and is itself the trivial Studio behind
+/// it, so any two builds are measured alike. `direct` rows talk to that Studio without a proxy.
+///
+///     test-tools.exe bench [--proxy <path>] [--label <name>] [--only latency,startup,handoff,contention,footprint] [--json]
+namespace studio_queue_tests
+
+priv const LARGE_BYTES: u64 = 2_097_152
+priv const NS_PER_MS: f64 = 1_000_000.0
+priv const READ_ARGS: str = r#"{"studio_id":"s1","path":"game.ServerScriptService.Main"}"#
+priv const EDIT_ARGS: str = r#"{"studio_id":"s1","file_path":"game.ServerScriptService.Main"}"#
+
+/// A Studio in which every call succeeds at once; `http_get` answers as much as a screenshot does.
+priv fn serve_upstream() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let big = ""
+    let reply = std.bytes.Bytes.new()
+    let lines = Lines {}
+    while std.sys.Stdio.read_in(mut lines.buf)? > 0 {
+        while lines.next() is .Some(line) {
+            let .Some(doc) = parse_line(line) else { continue }
+            let .Some(id) = doc.root().get("id") else { continue }
+            let tool = match doc.root().get("params") { .Some(params) => text_at(params, "name"), .None => "" }
+            if big.is_empty() && tool == "http_get" { big = "A".repeat(LARGE_BYTES) }
+            let text: [u8] = match tool {
+                "get_studio_state" => "- Current Studio Mode: Edit",
+                "http_get" => big,
+                _ => "ok",
+            }
+            reply.clear()
+            reply.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+            reply.push_bytes(text)
+            reply.push_str("\"}],\"isError\":false}}\n")
+            std.sys.Stdio.write_out(reply.view_of())?
+        }
+    }
+}
+
+// Results
+
+priv struct Metric { name: str, value: f64 }
+
+priv struct Report { rows: Vec<Metric> = [] }
+
+priv fn Report.add(mut r: Report, name: str, value: f64) { r.rows.push(Metric { name: name.clone(), value }) }
+
+priv fn Report.percentiles(mut r: Report, name: str, move samples: Vec<f64>) {
+    samples.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let last = samples.len() - 1
+    r.add("${name}_p50", samples[(last * 50 + 50) / 100])
+    r.add("${name}_p99", samples[(last * 99 + 50) / 100])
+}
+
+// A client that costs as little as possible
+
+/// What a benchmark needs; all of it may run on a worker thread.
+bundle BenchIo = { std.sys.Clock.Live, std.sys.SystemProcess }
+
+/// How to start the proxy and its Studio, or only that Studio.
+priv struct Launch { proxy: str, studio: str, dir: str, env: Vec<str> }
+
+priv linear struct Client { child: std.sys.IoChild, lines: Lines = Lines {}, last_id: u64 = 0 }
+
+priv fn Launch.open(l: Launch, proxied: bool, owner: str) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if proxied { l.proxy } else { l.studio })
+    if !proxied { cmd.args = ["--upstream"] }
+    let env = l.env.clone()
+    env.push("STUDIO_QUEUE_CHILD_CMD=${l.studio}")
+    env.push("STUDIO_QUEUE_CHILD_ARGS=[\"--upstream\"]")
+    env.push("STUDIO_QUEUE_DIR=${l.dir}")
+    env.push("STUDIO_QUEUE_OWNER=$owner")
+    env.push("STUDIO_QUEUE_EDIT_SETTLE_MS=0")
+    cmd.env = .Some(move env)
+    // Sharing stderr also shares the console; opening another would double the startup time.
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    Client { child: move child }
+}
+
+/// Lets the proxy end by itself, so that it frees what it holds.
+priv fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { child, lines: _, last_id: _ } = move c
+    child.close_stdin()
+    let _ = try child.wait_within(5_000_000_000)
+    child.abort()
+}
+
+priv fn Client.send(mut c: Client, tool: str, args: str) fails { std.sys.IoError } {
+    c.last_id += 1
+    c.child.write_all(
+        "{\"jsonrpc\":\"2.0\",\"id\":${c.last_id},\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}\n",
+    )?
+}
+
+/// Waits for the next reply, which must be a success.
+priv fn Client.receive(mut c: Client) fails { std.sys.IoError } {
+    while true {
+        if c.lines.next() is .Some(line) {
+            if std.bytes.rfind(line.view_of(), "\"isError\":false").is_none() { fail std.sys.io(.Invalid, "a failed call") }
+            return
+        }
+        if c.child.read_stdout_some(mut c.lines.buf)? == 0 { fail std.sys.io(.BrokenPipe, "the proxy") }
+    }
+}
+
+/// Makes one call and returns how many nanoseconds it took.
+priv fn Client.call(mut c: Client, tool: str, args: str) -> f64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    c.send(tool, args)?
+    c.receive()?
+    (std.sys.Clock.now() - started).to_f64()
+}
+
+/// Times `count` calls after `warmup` more, in units of `unit` nanoseconds.
+priv fn Client.sample(mut c: Client, tool: str, args: str, warmup: u64, count: u64, unit: f64) -> Vec<f64>
+    needs { std.sys.Clock } fails { std.sys.IoError }
+{
+    for _ in 0..warmup { let _ = c.call(tool, args)? }
+    let out: Vec<f64> = []
+    for _ in 0..count { out.push(c.call(tool, args)? / unit) }
+    out
+}
+
+// Sections
+
+priv fn bench_latency(l: Launch, proxied: bool, mut out: Report) needs { BenchIo } fails { std.sys.IoError } {
+    let c = l.open(proxied, "A")?
+    defer Client.close(move c)
+    let kind = if proxied { "proxy" } else { "direct" }
+    out.percentiles("${kind}_read_us", c.sample("script_read", READ_ARGS, 200, 5000, 1000.0)?)
+    out.percentiles("${kind}_2mb_reply_ms", c.sample("http_get", "{}", 0, 40, NS_PER_MS)?)
+
+    // Bounded, so neither side can fill a pipe while the other is blocked writing.
+    let started = std.sys.Clock.now()
+    for _ in 0..400 {
+        for _ in 0..50 { c.send("script_read", READ_ARGS)? }
+        for _ in 0..50 { c.receive()? }
+    }
+    out.add("${kind}_pipelined_reads_per_s", 20_000.0 * 1e9 / (std.sys.Clock.now() - started).to_f64())
+    if proxied { out.percentiles("proxy_edit_ms", c.sample("multi_edit", EDIT_ARGS, 50, 1000, NS_PER_MS)?) }
+}
+
+/// Milliseconds from starting a process to its first reply.
+priv fn first_reply_ms(l: Launch, proxied: bool) -> f64 needs { BenchIo } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let c = l.open(proxied, "A")?
+    defer Client.close(move c)
+    let _ = c.call("script_read", "{}")?
+    (std.sys.Clock.now() - started).to_f64() / NS_PER_MS
+}
+
+priv fn bench_startup(l: Launch, mut out: Report) needs { BenchIo } fails { std.sys.IoError } {
+    let _ = first_reply_ms(l, true)?
+    for (name, proxied) in [("direct_startup_ms", false), ("proxy_startup_ms", true)] {
+        let samples: Vec<f64> = []
+        for _ in 0..25 { samples.push(first_reply_ms(l, proxied)?) }
+        out.percentiles(name, move samples)
+    }
+}
+
+/// Time from one agent's Play stop being confirmed to the next queued agent's Play start.
+priv fn bench_handoff(l: Launch, mut out: Report) needs { BenchIo } fails { std.sys.IoError } {
+    let a = l.open(true, "A")?
+    defer Client.close(move a)
+    let b = l.open(true, "B")?
+    defer Client.close(move b)
+    let samples: Vec<f64> = []
+    for i in 0i64..60i64 {
+        let _ = a.call("start_stop_play", PLAY)?
+        b.send("start_stop_play", PLAY)?
+        // Vary the phase, so that a waiter that polls is sampled across its whole interval.
+        pause(60 + (i * 37) % 110)
+        let _ = a.call("start_stop_play", STOP)?
+        let freed = std.sys.Clock.now()
+        b.receive()?
+        samples.push((std.sys.Clock.now() - freed).to_f64() / NS_PER_MS)
+        let _ = b.call("start_stop_play", STOP)?
+    }
+    out.percentiles("handoff_ms", move samples)
+}
+
+priv const EDITS_EACH: u64 = 40
+
+/// Edits one script again and again. Returns when that began and ended.
+priv fn edit_away(l: Launch, owner: str) -> (u64, u64) needs { BenchIo } fails { std.sys.IoError } {
+    let c = l.open(true, owner)?
+    defer Client.close(move c)
+    let _ = c.call("script_read", "{}")?
+    let started = std.sys.Clock.now()
+    for _ in 0..EDITS_EACH { let _ = c.call("multi_edit", EDIT_ARGS)? }
+    (started, std.sys.Clock.now())
+}
+
+/// Four agents editing the same script as fast as the queue lets them.
+priv fn bench_contention(l: Launch, mut out: Report) needs { BenchIo, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (a, b, c, d) = all { edit_away(l, "A")?, edit_away(l, "B")?, edit_away(l, "C")?, edit_away(l, "D")? }
+    let first = std.num.min(std.num.min(a.0, b.0), std.num.min(c.0, d.0))
+    let last = std.num.max(std.num.max(a.1, b.1), std.num.max(c.1, d.1))
+    out.add("contended_edits_per_s", (4 * EDITS_EACH).to_f64() * 1e9 / (last - first).to_f64())
+}
+
+/// CPU milliseconds that `pid` uses per second, and its memory.
+priv fn watch_usage(pid: u32) -> Usage needs { BenchIo, Kernel32 } {
+    let none = Usage { cpu_ms: 0.0, private_mb: 0.0 }
+    let before = usage_of(pid) ?? none
+    pause(4000)
+    let after = usage_of(pid) ?? none
+    Usage { cpu_ms: (after.cpu_ms - before.cpu_ms) / 4.0, private_mb: after.private_mb }
+}
+
+/// CPU and memory of a proxy that is idle, then of one waiting in line.
+priv fn bench_footprint(l: Launch, mut out: Report) needs { BenchIo, Kernel32 } fails { std.sys.IoError } {
+    let a = l.open(true, "A")?
+    defer Client.close(move a)
+    let b = l.open(true, "B")?
+    defer Client.close(move b)
+    let _ = a.call("script_read", "{}")?
+    let _ = b.call("script_read", "{}")?
+    let idle = watch_usage(b.child.pid())
+    out.add("idle_cpu_ms_per_s", idle.cpu_ms)
+    out.add("idle_private_mb", idle.private_mb)
+    let _ = a.call("start_stop_play", PLAY)?
+    b.send("start_stop_play", PLAY)?
+    pause(200)
+    out.add("waiting_cpu_ms_per_s", watch_usage(b.child.pid()).cpu_ms)
+    let _ = a.call("start_stop_play", STOP)?
+    b.receive()?
+}
+
+/// The value after `name`, or `fallback`.
+priv fn option(args: Vec<str>, name: str, fallback: str) -> str {
+    let .Some(i) = args.find_index({ a => a == name }) else { return fallback.clone() }
+    if i + 1 < args.len() { args[i + 1].clone() } else { fallback.clone() }
+}
+
+priv fn run_bench(args: Vec<str>) needs { std.sys.Host, Kernel32, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("sq-bench")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let l = Launch {
+        proxy: option(args, "--proxy", "..\\blood\\studio-queue.exe"),
+        studio: std.sys.Process.self_path()?,
+        dir: tmp.path().clone(),
+        env: environment([]),
+    }
+    let only = option(args, "--only", "latency,startup,handoff,contention,footprint").split(",")
+    let out = Report {}
+    out.add("binary_size_mb", std.sys.Fs.stat(l.proxy)?.len.to_f64() / 1_048_576.0)
+    for section in only {
+        match section {
+            "latency" => {
+                bench_latency(l, false, mut out)?
+                bench_latency(l, true, mut out)?
+            }
+            "startup" => bench_startup(l, mut out)?,
+            "handoff" => bench_handoff(l, mut out)?,
+            "contention" => bench_contention(l, mut out)?,
+            "footprint" => bench_footprint(l, mut out)?,
+            _ => { std.sys.Stdio.eprintln("unknown section: $section") }
+        }
+    }
+    let label = option(args, "--label", "blood")
+    if args.contains("--json") {
+        let rows = ["${quote(m.name)}:${m.value}" for m in out.rows]
+        std.sys.Stdio.write_out("{\"label\":${quote(label)},\"metrics\":{${std.text.join(rows, ",")}}}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("== $label: ${l.proxy}\n")?
+    for m in out.rows {
+        let gap = " ".repeat(34 - std.num.min(m.name.len(), 33))
+        std.sys.Stdio.write_out("${m.name}$gap${std.text.fmt_f64_fixed(m.value, 3)}\n")?
+    }
+}

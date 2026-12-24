@@ -1,0 +1,33 @@
+/// `test-tools.exe`: what the tests and the benchmark run beside `studio-queue` itself.
+namespace studio_queue_tests
+
+priv const TOOLS_USAGE: str = "usage: test-tools --serve | --upstream | --ctrl-c <pid> | bench [options]"
+
+priv fn run_tool(args: Vec<str>) -> u8 needs { std.sys.Host, Kernel32, std.tasks.Tasks } fails { std.sys.IoError } {
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "--serve" || std.sys.Env.var("MOCK_SERVE").is_some() {
+        serve_mock()?
+    } else if first == "--upstream" {
+        serve_upstream()?
+    } else if first == "bench" {
+        run_bench(args)?
+    } else if first == "--ctrl-c" && args.len() == 2 {
+        if !send_ctrl_c((std.num.parse_u64(args[1]) ?? 0).to_u32()) { return 1 }
+    } else {
+        std.sys.Stdio.eprintln(TOOLS_USAGE)
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { Kernel32, std.tasks.PoolTasks } {
+        run_tool(args) catch {
+            e => {
+                std.sys.Stdio.eprintln("test-tools: $e")
+                1
+            }
+        }
+    }
+}
