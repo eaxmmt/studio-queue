@@ -733,6 +733,33 @@ test "a promoted waiter goes first and the others keep their order" {
     }
 }
 
+test "a manual Play is probed only once it has started" {
+    let a = Queue { cfg: Config { dir: "", probe_interval_ms: 0 }, owner: "a", pid: 1 }
+    let b = Queue { cfg: Config { dir: "", probe_interval_ms: 0 }, owner: "b", pid: 1 }
+    let s = QueueState.empty("s1")
+    assert a.acquire_play_in(mut s, 1_000, .ManualPlay, "start_stop_play", false) is .Granted { .. }
+    let starting = b.acquire_play_in(mut s, 1_000, .ManualPlay, "start_stop_play", false)
+    assert starting is .Busy(out) && !out.probe
+    assert a.mark_active_in(mut s, 1_000)
+    let started = b.acquire_play_in(mut s, 1_000, .ManualPlay, "start_stop_play", false)
+    assert started is .Busy(out) && out.probe
+}
+
+test "a dead or idle holder is kept for recovery, a long busy one keeps its lease" {
+    provide { std.sys.Host } {
+        let me = std.sys.Process.pid()
+        let cfg = Config { dir: "", max_hold_ms: 500 }
+        for (pid, last_activity_ms, lost) in [(me, 10_000u64, false), (me, 9_000u64, true), (999_999_999u32, 10_000u64, true)] {
+            let s = QueueState.empty("s1")
+            s.holder = .Some(Holder {
+                owner_id: "a", pid, kind: .ManualPlay, since_ms: 1, last_activity_ms, last_probe_ms: .None, last_recovery_ms: .None,
+            })
+            prune(mut s, 10_000, cfg)
+            assert s.holder is .Some(h) && h.needs_recovery == lost
+        }
+    }
+}
+
 test "a studio is listed, inspected and cleared by its id" {
     provide { std.sys.Host, Kernel32 } {
         let tmp = std.r#test.TempDir.with_prefix("sq-admin")?
