@@ -98,7 +98,7 @@ priv fn Playtest.step(mut p: Playtest, step: std.json.DocNode, number: u64) -> N
         return p.call("execute_luau", "$fields,\"code\":${json_str(arg_str(some, "code") ?? "")}")
     }
     if p.action == "screenshot" {
-        let shot = ",\"capture_id\":${json_str(arg_str(some, "capture_id") ?? "playtest_$number")}"
+        let shot = "$fields,\"capture_id\":${json_str(arg_str(some, "capture_id") ?? "playtest_$number")}"
         copy_fields(mut shot, step, ["camera_position", "look_at_position"])
         return p.call("screen_capture", shot)
     }
@@ -137,7 +137,7 @@ priv fn Playtest.enter(mut p: Playtest, stage: Stage) -> Next {
         },
         .Console => if arg_bool(args, "include_console") ?? true { p.call("get_console_output", "") } else { p.enter(.FinalShot) },
         .FinalShot => if arg_bool(args, "capture_screenshot") ?? false {
-            p.call("screen_capture", ",\"capture_id\":\"playtest_final\"")
+            p.call("screen_capture", ",\"datamodel_type\":\"Client\",\"capture_id\":\"playtest_final\"")
         } else {
             p.enter(.Stop)
         },
@@ -315,6 +315,18 @@ test "a playtest runs its steps, collects the console and always stops" {
     assert text.contains("completed with errors in 1.50s (studio: s1)")
     assert text.contains("1. luau (Server): ERROR — boom")
     assert text.contains("Console (errors): none")
+}
+
+test "every screenshot names the datamodel that Studio requires" {
+    let args = r#"{"studio_id":"s1","wait_seconds":0,"include_console":false,"capture_screenshot":true,"steps":[{"action":"screenshot"}]}"#
+    let p = Playtest.new("1", "s1", args, [], 0)
+    let ok = Reply { ok: true, text: "" }
+    for id in ["playtest_1", "playtest_final"] {
+        let next = p.advance(ok.clone())
+        assert next is .Call { tool: "screen_capture", args: sent } &&
+            sent == "{\"studio_id\":\"s1\",\"datamodel_type\":\"Client\",\"capture_id\":\"$id\"}"
+    }
+    assert p.advance(ok.clone()) is .Stop
 }
 
 test "a cancelled playtest waits for Start before it stops" {
