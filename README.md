@@ -23,14 +23,10 @@ Point your MCP client's Roblox Studio server command at `blood/studio-queue.exe`
 
 ## Test
 
-`blood test` in `blood/` runs the unit tests. The integration scenarios and the benchmark are a separate Rust 1.89+ crate that drives the built program:
-
 ```bash
-cargo test
-cargo bench --bench proxy
+cd blood
+blood test
 ```
-
-Set `STUDIO_QUEUE_TEST_BIN`, or pass `-- --proxy <path>` to the benchmark, to use another build.
 
 ## CLI
 

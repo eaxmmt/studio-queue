@@ -1,4 +1,6 @@
-# Tests and benchmark for the Blood program in `blood/`. Nothing here is part of it.
+# Integration tests and benchmark for the Blood program in `blood/`. Nothing here is part of it.
+# Build the program as the README describes, then run `cargo test` or `cargo bench --bench proxy`.
+# To use another build, set STUDIO_QUEUE_TEST_BIN, or pass `-- --proxy <path>` to the benchmark.
 [package]
 name = "studio-queue-tests"
 version = "0.1.0"
