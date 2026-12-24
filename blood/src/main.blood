@@ -16,7 +16,7 @@ priv fn newest_studio_mcp(versions: str) -> str needs { std.sys.Fs } {
     let best_ns = std.i64.MIN
     let entries = try { std.sys.Fs.list(versions)? } catch { std.sys.IoError { .. } => { return best } }
     for entry in entries {
-        let path = "$versions/${entry.name}/StudioMCP.exe"
+        let path = "$versions\\${entry.name}\\StudioMCP.exe"
         let .Ok(stat) = (try std.sys.Fs.stat(path)) else { continue }
         if stat.modified.ns > best_ns {
             best_ns = stat.modified.ns
@@ -24,6 +24,17 @@ priv fn newest_studio_mcp(versions: str) -> str needs { std.sys.Fs } {
         }
     }
     best
+}
+
+priv fn roblox_dir() -> str needs { std.sys.Env } { "${env_text("LOCALAPPDATA") ?? ""}\\Roblox" }
+
+/// Where Studio keeps its MCP server: the batch launcher if it is there, or else the newest version.
+priv fn studio_mcp_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = roblox_dir()
+    let launcher = "$root\\mcp.bat"
+    if std.sys.Fs.exists(launcher) ?? false { return launcher }
+    let found = newest_studio_mcp("$root\\Versions")
+    if found.is_empty() { launcher } else { found }
 }
 
 priv fn upstream_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
@@ -37,14 +48,11 @@ priv fn upstream_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } 
         cmd.args = [script]
         return cmd
     }
-    let root = "${env_text("LOCALAPPDATA") ?? ""}\\Roblox"
-    if !(std.sys.Fs.exists("$root\\mcp.bat") ?? false) {
-        let found = newest_studio_mcp("$root\\Versions")
-        if !found.is_empty() { return std.sys.command(found) }
-    }
+    let path = studio_mcp_path()
+    if !path.ends_with(".bat") { return std.sys.command(path) }
     let cmd = std.sys.command("cmd.exe")
     cmd.args = ["/d", "/c", ".\\mcp.bat"]
-    cmd.cwd = root
+    cmd.cwd = roblox_dir()
     cmd
 }
 
@@ -105,6 +113,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             "status" => run_status(rest),
             "watch" => run_watch(rest),
             "clear" => run_clear(rest),
+            "doctor" => run_doctor(),
             "-h" | "--help" | "help" => { say("studio-queue $VERSION\n$USAGE"); 0 }
             "-V" | "--version" | "version" => { say("studio-queue $VERSION"); 0 }
             _ => {

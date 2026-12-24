@@ -32,7 +32,7 @@ priv fn env_ms(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
 
 pub fn Config.from_env() -> Config needs { std.sys.Env } {
     let base = env_text("LOCALAPPDATA") ?? (env_text("TEMP") ?? ".")
-    let d = Config { dir: env_text("STUDIO_QUEUE_DIR") ?? "$base/Roblox/studio-queue" }
+    let d = Config { dir: env_text("STUDIO_QUEUE_DIR") ?? "$base\\Roblox\\studio-queue" }
     Config {
         wait_ms: env_ms("STUDIO_QUEUE_WAIT_MS", env_ms("STUDIO_LOCK_WAIT_MS", d.wait_ms)),
         max_hold_ms: env_ms("STUDIO_QUEUE_MAX_HOLD_MS", env_ms("STUDIO_LOCK_MAX_HOLD_MS", d.max_hold_ms)),

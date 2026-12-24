@@ -1,0 +1,149 @@
+/// The `doctor` command: checks the setup, then talks to a real proxy like an MCP client would.
+/// Mirrors `run_doctor` in `src/main.rs`.
+namespace studio_queue
+
+priv const REPLY_MS: u64 = 10_000
+priv const TOOLS_REPLY_MS: u64 = 30_000
+priv const EXIT_MS: u64 = 2_000
+priv const STDERR_LINES: u64 = 20
+
+/// A proxy under test. Its owner must close or abort `child`.
+priv linear struct Trial { child: std.sys.IoChild, lines: Lines }
+
+priv fn Trial.send(mut t: Trial, message: str) {
+    // A proxy that is gone shows in the missing reply.
+    let _ = try t.child.write_all("$message\n")
+}
+
+/// The response to request `id`, or `None` if it does not come within `timeout_ms`.
+priv fn Trial.reply(mut t: Trial, id: u64, timeout_ms: u64) -> Option<std.json.Doc> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * MS
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        // Zero is a closed pipe.
+        if (t.child.read_stdout_within(mut t.lines.buf, deadline - now) ?? 0) == 0 { return .None }
+        for line in t.lines.take() {
+            let doc = std.json.Doc.new()
+            if (try doc.parse_bytes_into(line)).is_err() { continue }
+            let got: Option<u64> = match doc.root().get("id") { .Some(node) => node.as_u64(), .None => .None }
+            if got == .Some(id) { return .Some(move doc) }
+        }
+    }
+    .None
+}
+
+/// Whether the proxy completes the handshake and offers `playtest`.
+priv fn Trial.handshake(mut t: Trial) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    t.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"studio-queue-doctor","version":"0.1.0"}}}"#)
+    let .Some(hello) = t.reply(1, REPLY_MS) else {
+        std.sys.Stdio.eprintln("  initialize: NO RESPONSE - the upstream Studio MCP did not answer")
+        return false
+    }
+    if hello.root().get("result").is_none() {
+        std.sys.Stdio.eprintln("  initialize: unexpected response: ${hello.encode()}")
+        return false
+    }
+    say("  initialize: OK")
+
+    t.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    t.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let .Some(listed) = t.reply(2, TOOLS_REPLY_MS) else {
+        std.sys.Stdio.eprintln("  tools/list: NO RESPONSE")
+        return false
+    }
+    let (count, has_playtest) = tools_in(listed)
+    if !has_playtest {
+        std.sys.Stdio.eprintln("  tools/list: FAIL ('playtest' missing; $count tools returned)")
+        return false
+    }
+    say("  tools/list: OK ($count tools, 'playtest' injected)")
+
+    t.send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_roblox_studios","arguments":{}}}"#)
+    let .Some(studios) = t.reply(3, REPLY_MS) else {
+        say("  list_roblox_studios: no response (Roblox Studio may not be open)")
+        return true
+    }
+    let reply = Reply.of(studios.root())
+    let shown: Vec<str> = []
+    for line in reply.text.lines() { if shown.len() < 3 { shown.push(line.clone()) } }
+    let verdict = if reply.ok { "OK" } else { "WARN" }
+    say("  list_roblox_studios: $verdict - ${std.text.join(shown, " | ")}")
+    true
+}
+
+/// How many tools a `tools/list` response names, and whether `playtest` is one.
+priv fn tools_in(doc: std.json.Doc) -> (u64, bool) {
+    let .Some(result) = doc.root().get("result") else { return (0, false) }
+    let .Some(tools) = result.get("tools") else { return (0, false) }
+    let found = false
+    let each = tools.elems()
+    while each.next(tools) is .Some(tool) { found = found || (arg_str(.Some(tool), "name") ?? "") == "playtest" }
+    (tools.len(), found)
+}
+
+/// Lets the proxy end by itself, so that it can clean up, and returns the end of its stderr.
+priv fn Trial.finish(move t: Trial) -> Vec<str> needs { std.sys.Process } {
+    let Trial { child, lines: _ } = move t
+    child.close_stdin()
+    let _ = try child.wait_within(EXIT_MS * MS)
+    let raw = std.bytes.Bytes.new()
+    while (child.read_stderr_within(mut raw, 0) ?? 0) > 0 {}
+    child.abort()
+    let said = (raw.to_str() ?? "").lines()
+    while said.len() > STDERR_LINES { let _ = said.try_remove(0) }
+    said
+}
+
+priv fn check_upstream() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if env_text("STUDIO_QUEUE_CHILD_CMD") is .Some(program) {
+        return say("  OK (override via STUDIO_QUEUE_CHILD_CMD=$program)")
+    }
+    if env_text("STUDIO_LOCK_CHILD") is .Some(script) {
+        return say("  OK (override via STUDIO_LOCK_CHILD=$script)")
+    }
+    let path = studio_mcp_path()
+    if std.sys.Fs.exists(path) ?? false { return say("  OK (found $path)") }
+    std.sys.Stdio.eprintln("  WARN: $path not found - is Roblox Studio installed?")
+}
+
+pub fn run_doctor() -> u8 needs { std.sys.Host } {
+    say("studio-queue v$VERSION doctor\n")
+    let dir = Config.from_env().dir
+    say("[1/3] State directory: $dir")
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("  FAIL: could not create state dir: $e")
+            return 1
+        }
+    }
+    say("  OK")
+
+    say("[2/3] Upstream Roblox Studio MCP:")
+    check_upstream()
+
+    say("[3/3] Live MCP proxy handshake (initialize -> tools/list -> list_roblox_studios):")
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }
+    let started = try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["proxy"]
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("  FAIL: could not start the proxy: $e")
+            return 1
+        }
+    }
+    let trial = Trial { child: move started, lines: Lines {} }
+    let ok = trial.handshake()
+    let said = trial.finish()
+    if ok {
+        say("\nAll checks passed.")
+        return 0
+    }
+    if !said.is_empty() { std.sys.Stdio.eprintln("\nProxy/upstream stderr:") }
+    for line in said { std.sys.Stdio.eprintln("  $line") }
+    1
+}

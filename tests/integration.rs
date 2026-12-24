@@ -1505,7 +1505,7 @@ fn doctor_discovers_newest_studio_without_batch_file() {
             fs::copy(find_mock_studio_bin(), path).unwrap();
         }
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_studio-queue"))
+    let output = Command::new(studio_queue_bin())
         .arg("doctor")
         .env("LOCALAPPDATA", &dir)
         .env("MOCK_SERVE", "1")
