@@ -1,19 +1,18 @@
+# Tests and benchmark for the Blood program in `blood/`. Nothing here is part of it.
 [package]
-name = "studio-queue"
+name = "studio-queue-tests"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-readme = "README.md"
-repository = "https://github.com/eaxmmt/studio-queue"
-description = "FIFO queue and MCP proxy for coordinating multiple AI agents sharing Roblox Studio"
-keywords = ["roblox", "mcp", "ai", "queue", "proxy"]
-categories = ["command-line-utilities", "development-tools"]
+publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[test]]
+name = "integration"
 
 [[test]]
 name = "mock_studio"

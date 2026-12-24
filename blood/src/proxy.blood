@@ -2,7 +2,6 @@
 ///
 /// Two readers turn the client's and the upstream's output into [[Event]]s. Everything else happens
 /// on the loop's thread, so nothing here needs a lock and calls cannot race their cancellation.
-/// Mirrors `src/proxy.rs`.
 namespace studio_queue
 
 /// What the event loop needs; all of it may run on a worker thread.

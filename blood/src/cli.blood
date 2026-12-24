@@ -1,5 +1,5 @@
 /// The commands that look at or repair the queues from outside a proxy: `status`, `watch` and
-/// `clear`. Flags, texts and exit codes match `src/main.rs`.
+/// `clear`.
 namespace studio_queue
 
 pub const VERSION: str = "0.1.0"

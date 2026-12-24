@@ -1,5 +1,4 @@
-/// Entry point: the proxy, unless the first argument names another command. Commands and texts
-/// match the Rust CLI in `src/main.rs`.
+/// Entry point: the proxy, unless the first argument names another command.
 namespace studio_queue
 
 /// `STUDIO_QUEUE_CHILD_ARGS`: a JSON array of strings, or words.

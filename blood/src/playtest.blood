@@ -1,5 +1,5 @@
 /// The `playtest` tool as a state machine: it says what to ask Studio next and builds the final
-/// report, while `proxy.blood` does the talking. Mirrors `src/playtest.rs`.
+/// report, while `proxy.blood` does the talking.
 namespace studio_queue
 
 priv const MAX_CONSOLE_LINES: u64 = 200

@@ -1,6 +1,4 @@
 /// The cross-process FIFO queue: one lock file and one JSON state file per Studio.
-///
-/// Names, JSON shape and rules match `src/queue.rs`, so both proxies can share a state directory.
 namespace studio_queue
 
 priv const RECENT_EDIT_RETENTION_MS: u64 = 600_000
@@ -203,7 +201,7 @@ test "studio ids become safe, distinct file names" {
     assert sanitize_studio_id("con") == "_con"
     assert sanitize_studio_id("NUL") == "_NUL"
     assert sanitize_studio_id("a/b") != sanitize_studio_id("a:b")
-    // Same name as the Rust proxy, or the two would queue separately.
+    // Fixed, or proxies of different versions would queue separately.
     assert sanitize_studio_id("a/b") == "a_b_e620c3190468cf61"
 }
 

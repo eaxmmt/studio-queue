@@ -1,4 +1,4 @@
-/// Blood port of the studio-queue proxy. Windows only: `win32.blood` binds the few kernel32
+/// The studio-queue proxy and its commands. Windows only: `win32.blood` binds the few kernel32
 /// calls that `std.sys` cannot express (see its header).
 Package {
     name: "studio_queue"

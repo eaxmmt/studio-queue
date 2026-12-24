@@ -1,5 +1,4 @@
-/// What each Studio tool needs from the queue, and how to read Studio's replies. Mirrors
-/// `src/tools.rs`.
+/// What each Studio tool needs from the queue, and how to read Studio's replies.
 namespace studio_queue
 
 @derive(Eq, Copy)

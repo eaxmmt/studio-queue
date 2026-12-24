@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
-use studio_queue::queue::{now_ms, QueueConfig, StudioQueue};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -26,10 +26,72 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Another implementation, such as the one in `blood/`, can run these scenarios too.
-fn studio_queue_bin() -> String {
-    std::env::var("STUDIO_QUEUE_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_studio-queue").to_string())
+/// The program under test: `STUDIO_QUEUE_TEST_BIN`, or else the build that the README describes.
+fn studio_queue_bin() -> PathBuf {
+    let bin = std::env::var_os("STUDIO_QUEUE_TEST_BIN").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("blood/studio-queue.exe"),
+        PathBuf::from,
+    );
+    assert!(
+        bin.is_file(),
+        "{} is missing: build it as the README describes",
+        bin.display()
+    );
+    bin
+}
+
+fn now_ms() -> u128 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
+}
+
+/// The parts of a queue's state that the scenarios check.
+#[derive(Deserialize)]
+struct QueueState {
+    holder: Option<Holder>,
+    waiters: Vec<Waiter>,
+    active_edits: Vec<Value>,
+    active_ops: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Holder {
+    owner_id: String,
+    pid: u32,
+    kind: String,
+    play_active: bool,
+    needs_recovery: bool,
+}
+
+#[derive(Deserialize)]
+struct Waiter {
+    owner_id: String,
+    timed_out_at_ms: Option<u64>,
+}
+
+fn inspect(dir: &Path, studio: &str) -> QueueState {
+    inspect_with(dir, studio, &[])
+}
+
+fn inspect_with(dir: &Path, studio: &str, env: &[(&str, &str)]) -> QueueState {
+    let output = Command::new(studio_queue_bin())
+        .args(["status", "--json", "--studio", studio])
+        .env("STUDIO_QUEUE_DIR", dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let mut states: Vec<QueueState> =
+        serde_json::from_slice(&output.stdout).expect("status prints the queue as JSON");
+    states.remove(0)
+}
+
+/// Takes the lease away from the current holder, as if it had gone silent.
+fn force_recovery(dir: &Path, studio: &str) {
+    let lock = fs::File::create(dir.join(format!("{studio}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let path = dir.join(format!("{studio}.json"));
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    state["holder"]["needs_recovery"] = json!(true);
+    fs::write(path, state.to_string()).unwrap();
 }
 
 fn find_mock_studio_bin() -> PathBuf {
@@ -467,8 +529,7 @@ fn scenario_05_playtest_tool_and_error_cleanup() {
     );
     assert!(response_is_error(&fail_resp));
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s1").holder.is_none());
 
     let log_text = fs::read_to_string(&log).unwrap();
     let stop_count = log_text
@@ -704,8 +765,7 @@ fn scenario_10_cancelled_waiter_never_hits_server() {
     }));
     thread::sleep(Duration::from_millis(180));
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    assert!(q.inspect("s1").unwrap().waiters.is_empty());
+    assert!(inspect(&dir, "s1").waiters.is_empty());
 
     let _ = a.call_tool(
         2,
@@ -736,8 +796,7 @@ fn scenario_11_failed_play_start_releases_lock() {
     );
     assert!(response_is_error(&r_a));
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s1").holder.is_none());
 
     let r_b = b.call_tool(
         2,
@@ -910,8 +969,7 @@ fn scenario_16_graceful_shutdown_stops_play_and_releases_lock() {
     let status = a.close_stdin_and_wait();
     assert!(status.success());
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s1").holder.is_none());
 
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(
@@ -991,8 +1049,7 @@ fn scenario_17_slow_edit_never_allows_play_start_past_max_edit_wait() {
         response_is_error(&r_timeout),
         "Play must NOT start while another agent is still actively editing: {r_timeout}"
     );
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    let state = q.inspect("s1").unwrap();
+    let state = inspect(&dir, "s1");
     assert!(
         state.holder.is_none(),
         "queue holder must remain None after edit-wait timeout"
@@ -1074,10 +1131,7 @@ fn scenario_18_failed_manual_stop_retains_lock_until_verified_recovery() {
     );
     assert!(response_is_error(&r_stop_fail));
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    let holder = q
-        .inspect("s1")
-        .unwrap()
+    let holder = inspect(&dir, "s1")
         .holder
         .expect("holder MUST remain set when stop fails and Studio is still in Play");
     assert_eq!(holder.owner_id, "agent-A");
@@ -1153,10 +1207,7 @@ fn scenario_19_failed_playtest_stop_reports_error_and_retains_lock() {
         "expected error summary for failed stop, got: {txt}"
     );
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    let holder = q
-        .inspect("s1")
-        .unwrap()
+    let holder = inspect(&dir, "s1")
         .holder
         .expect("holder must remain marked for recovery when playtest stop fails");
     assert!(holder.needs_recovery);
@@ -1173,7 +1224,7 @@ fn scenario_19_failed_playtest_stop_reports_error_and_retains_lock() {
         }),
     );
     assert!(!response_is_error(&r_b));
-    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s1").holder.is_none());
 
     let violations = read_shared_violations(&shared);
     assert!(
@@ -1207,10 +1258,7 @@ fn scenario_20_dead_holder_in_shared_play_mode_is_stopped_before_next_agent() {
     // Hard-kill A while shared Studio is STILL in Play mode
     a.kill();
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    let holder = q
-        .inspect("s1")
-        .unwrap()
+    let holder = inspect(&dir, "s1")
         .holder
         .expect("dead holder must not be silently dropped before Studio is verified stopped");
     assert!(holder.needs_recovery);
@@ -1454,11 +1502,10 @@ fn scenario_24_long_running_edit_heartbeat_survives_past_stale_window() {
     // Sleep past the 300ms stale threshold while the 650ms edit is still in flight
     thread::sleep(Duration::from_millis(380));
 
-    let mut cfg = QueueConfig::with_state_dir(dir.clone());
-    cfg.max_hold_ms = 300;
-    let q = StudioQueue::new(cfg);
     assert_eq!(
-        q.inspect("s1").unwrap().active_edits.len(),
+        inspect_with(&dir, "s1", &[("STUDIO_QUEUE_MAX_HOLD_MS", "300")])
+            .active_edits
+            .len(),
         1,
         "watchdog heartbeat must keep live long-running edit from expiring"
     );
@@ -1526,38 +1573,30 @@ fn same_owner_restart_and_forced_recovery_preserve_successor() {
     let log = dir.join("old.log");
     let mut old = ProxyAgent::spawn(&dir, "thread", &[("MOCK_LOG_FILE", log.to_str().unwrap())]);
     let mut new = ProxyAgent::spawn(&dir, "thread", &[]);
-    let queue = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
     old.call_tool_async(1, "playtest", json!({"studio_id":"s","wait_seconds":2}));
     let deadline = Instant::now() + Duration::from_secs(5);
-    let holder = loop {
-        if let Some(h) = queue.inspect("s").unwrap().holder.filter(|h| h.play_active) {
-            break h;
-        }
+    while inspect(&dir, "s")
+        .holder
+        .filter(|h| h.play_active)
+        .is_none()
+    {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(20));
-    };
-    assert!(!queue
-        .request_recovery_if_matches("s", "other", holder.since_ms)
-        .unwrap());
-    assert!(!queue
-        .request_recovery_if_matches("s", "thread", holder.since_ms + 1)
-        .unwrap());
+    }
     new.call_tool_async(
         2,
         "start_stop_play",
         json!({"studio_id":"s","is_start":true}),
     );
     assert!(new.recv_timeout(Duration::from_millis(200)).is_none());
-    assert!(queue
-        .request_recovery_if_matches("s", "thread", holder.since_ms)
-        .unwrap());
+    force_recovery(&dir, "s");
     assert!(!response_is_error(
         &new.recv_timeout(Duration::from_secs(5)).unwrap()
     ));
     let result = old.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(response_is_error(&result) && response_text(&result).contains("lost"));
     old.close_stdin_and_wait();
-    let successor = queue.inspect("s").unwrap().holder.unwrap();
+    let successor = inspect(&dir, "s").holder.unwrap();
     assert_eq!(successor.pid, new.child.id());
     assert!(!successor.needs_recovery);
     assert_eq!(
@@ -1575,7 +1614,6 @@ fn observer_reads_during_play_but_mutations_wait() {
     let dir = temp_dir("observer");
     let mut a = ProxyAgent::spawn(&dir, "thread:one", &[]);
     let mut b = ProxyAgent::spawn(&dir, "thread:two", &[("STUDIO_QUEUE_OBSERVER", "1")]);
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
     assert!(!response_is_error(&a.call_tool(
         1,
         "start_stop_play",
@@ -1597,7 +1635,7 @@ fn observer_reads_during_play_but_mutations_wait() {
             json!({"studio_id":"s"})
         )));
     }
-    let state = q.inspect("s").unwrap();
+    let state = inspect(&dir, "s");
     assert!(state.waiters.is_empty() && state.active_ops.is_empty());
     for (i, (name, args)) in [
         ("screen_capture", json!({"studio_id":"s","camera":true})),
@@ -1625,19 +1663,18 @@ fn observer_reads_during_play_but_mutations_wait() {
         "subagent",
         json!({"studio_id":"s"})
     )));
-    assert!(q.inspect("s").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s").holder.is_none());
 }
 
 #[test]
 fn subagent_holds_play_until_edit_is_verified() {
     let dir = temp_dir("subagent");
     let mut agent = ProxyAgent::spawn(&dir, "agent", &[("MOCK_RUNTIME_OP_DELAY_MS", "700")]);
-    let queue = StudioQueue::new(QueueConfig::with_state_dir(dir));
     agent.call_tool_async(1, "subagent", json!({"studio_id":"s"}));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(h) = queue.inspect("s").unwrap().holder {
-            assert_eq!(h.kind, studio_queue::HoldKind::Playtest);
+        if let Some(h) = inspect(&dir, "s").holder {
+            assert_eq!(h.kind, "playtest");
             break;
         }
         assert!(Instant::now() < deadline);
@@ -1646,7 +1683,7 @@ fn subagent_holds_play_until_edit_is_verified() {
     assert!(!response_is_error(
         &agent.recv_timeout(Duration::from_secs(5)).unwrap()
     ));
-    assert!(queue.inspect("s").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s").holder.is_none());
 }
 
 #[cfg(windows)]
@@ -1707,8 +1744,7 @@ fn ctrl_c_stops_play_and_releases_lock() {
     let status = wait_for_exit(&mut a.child, "proxy ignored Ctrl-C");
     assert!(status.success(), "{status}");
 
-    let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
-    assert!(q.inspect("s1").unwrap().holder.is_none());
+    assert!(inspect(&dir, "s1").holder.is_none());
     assert!(fs::read_to_string(&log)
         .unwrap()
         .contains("\"is_start\":false"));
@@ -1746,8 +1782,7 @@ fn status_and_clear_show_and_free_a_held_studio() {
     let (code, text) = run(&["status", "--studio", "s1"]);
     assert_eq!(code, 0);
     assert!(text.contains("Holder: owner=agent-A") && text.contains("#1 owner=agent-B"));
-    let states: Vec<studio_queue::QueueState> =
-        serde_json::from_str(&run(&["status", "--json"]).1).unwrap();
+    let states: Vec<QueueState> = serde_json::from_str(&run(&["status", "--json"]).1).unwrap();
     assert_eq!(states[0].holder.as_ref().unwrap().pid, a.child.id());
 
     let (code, text) = run(&["clear"]);

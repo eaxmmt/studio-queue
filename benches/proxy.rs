@@ -1,7 +1,7 @@
-//! Black-box benchmark for any studio-queue proxy binary.
+//! Black-box benchmark for a studio-queue proxy binary.
 //!
 //! The proxy is driven over stdio exactly as an MCP client drives it, with this same
-//! executable acting as a trivial upstream, so implementations in different languages are
+//! executable acting as a trivial upstream, so any two builds are
 //! measured identically. `direct` rows talk to the upstream without a proxy.
 //!
 //!   cargo bench --bench proxy
@@ -31,8 +31,8 @@ fn main() {
     };
     let proxy = opt("--proxy")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_studio-queue")));
-    let label = opt("--label").unwrap_or_else(|| "rust".into());
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("blood/studio-queue.exe"));
+    let label = opt("--label").unwrap_or_else(|| "blood".into());
 
     let only = opt("--only");
     let wants = |section: &str| {

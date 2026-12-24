@@ -1,5 +1,4 @@
 /// The `doctor` command: checks the setup, then talks to a real proxy like an MCP client would.
-/// Mirrors `run_doctor` in `src/main.rs`.
 namespace studio_queue
 
 priv const REPLY_MS: u64 = 10_000
