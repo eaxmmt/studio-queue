@@ -636,6 +636,122 @@ pub fn Queue.clean_up_on_exit(q: Queue, unstopped: Vec<str>)
     }
 }
 
+/// The pruned state of `studio`, which is empty for one that never queued.
+pub fn Queue.inspect(q: Queue, studio: str) -> QueueState
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
+{
+    if !q.knows(studio) { return QueueState.empty(studio) }
+    q.update(studio) { mut s, _ => s.clone() }?
+}
+
+/// Every studio with a state file, by id. One that cannot be read right now is left out.
+pub fn Queue.list_studios(q: Queue) -> Vec<QueueState>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
+{
+    let entries = try { std.sys.Fs.list(q.cfg.dir)? } catch {
+        std.sys.IoError { kind, path } => if kind == .NotFound { [] } else { fail std.sys.io(kind, path) },
+    }
+    let ids: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read_text("${q.cfg.dir}/${entry.name}") ?? ""
+        let id = match (try std.json.decode<QueueState>(raw)) { .Ok(s) => s.studio_id.clone(), .Err(_) => "" }
+        // A damaged file still names its studio.
+        if id.is_empty() { id = "${entry.name[0u64..entry.name.len() - 5]}" }
+        if !ids.contains(id) { ids.push(move id) }
+    }
+    ids.sort()
+    let states: Vec<QueueState> = []
+    for id in ids { if (try q.inspect(id)) is .Ok(s) { states.push(s.clone()) } }
+    states
+}
+
+priv fn Queue.knows(q: Queue, studio: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${q.cfg.dir}/${sanitize_studio_id(studio)}.json") ?? false
+}
+
+priv fn take_holder(mut s: QueueState) -> Option<Holder> {
+    let held = s.holder.clone()
+    s.holder = .None
+    held
+}
+
+/// Frees `studio` whoever holds it, returning the holder it had. Does not stop Play in Studio.
+pub fn Queue.force_clear_holder(q: Queue, studio: str) -> Option<Holder>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
+{
+    if !q.knows(studio) { return .None }
+    q.update(studio) { mut s, _ => take_holder(mut s) }?
+}
+
+priv fn promote_in(mut s: QueueState, now: u64, owner: str) -> bool {
+    let .Some(i) = s.waiters.find_index({ w => w.owner_id == owner }) else { return false }
+    let first = s.waiters[i].seq
+    for w in s.waiters { first = std.num.min(first, w.seq) }
+    if s.waiters[i].seq > first {
+        // Sequence numbers start at 1, so there is usually room below the first.
+        if first == 0 {
+            for w in mut s.waiters { w.seq += 1; s.next_seq = std.num.max(s.next_seq, w.seq + 1) }
+            first = 1
+        }
+        s.waiters[i].seq = first - 1
+    }
+    s.waiters[i].timed_out_at_ms = .None
+    s.waiters[i].heartbeat_ms = now
+    s.waiters.sort_by_key { w => w.seq }
+    true
+}
+
+/// Moves `owner` to the front of the line; `false` if it is not in it.
+pub fn Queue.promote_waiter(q: Queue, studio: str, owner: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
+{
+    if !q.knows(studio) { return false }
+    q.update(studio) { mut s, now => promote_in(mut s, now, owner) }?
+}
+
+priv fn test_waiter(owner: str, seq: u64) -> Waiter {
+    Waiter {
+        owner_id: owner.clone(), pid: 1, seq, enqueued_ms: 0, heartbeat_ms: 0, timed_out_at_ms: .Some(1),
+        tool: "multi_edit", edit_scope: .None, edit_target: .None,
+    }
+}
+
+test "a promoted waiter goes first and the others keep their order" {
+    for base in [0u64, 1u64, 7u64] {
+        let s = QueueState.empty("s1")
+        s.next_seq = base + 3
+        for i in 0..3u64 { s.waiters.push(test_waiter(["a", "b", "c"][i], base + i)) }
+        assert promote_in(mut s, 50, "c")
+        assert s.waiters[0].owner_id == "c"
+        assert s.waiters[1].owner_id == "a"
+        assert s.waiters[2].owner_id == "b"
+        assert s.waiters[0].timed_out_at_ms.is_none()
+        assert s.waiters[0].heartbeat_ms == 50
+        assert s.waiters[2].seq < s.next_seq
+        assert !promote_in(mut s, 50, "d")
+    }
+}
+
+test "a studio is listed, inspected and cleared by its id" {
+    provide { std.sys.Host, Kernel32 } {
+        let tmp = std.r#test.TempDir.with_prefix("sq-admin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let q = Queue { cfg: Config { dir: tmp.path().clone() }, owner: "me", pid: std.sys.Process.pid() }
+        assert q.list_studios()?.is_empty()
+        assert q.inspect("a/b")?.holder.is_none()
+        assert q.list_studios()?.is_empty()
+        let _ = q.acquire_play("a/b", .ManualPlay, "start_stop_play", false)?
+        std.sys.write_text("${tmp.path()}/damaged.json", "{")?
+        let all = q.list_studios()?
+        assert all.len() == 2
+        assert all[0].studio_id == "a/b"
+        assert all[1].studio_id == "damaged"
+        assert q.force_clear_holder("a/b")?.is_some()
+        assert q.force_clear_holder("a/b")?.is_none()
+    }
+}
+
 pub fn recent_edits_notice(edits: Vec<EditRecord>) -> Option<str> {
     let seen: Vec<str> = []
     for back in 1..=edits.len() {
