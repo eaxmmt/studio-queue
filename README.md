@@ -23,10 +23,22 @@ Point your MCP client's Roblox Studio server command at `blood/studio-queue.exe`
 
 ## Test
 
+Unit tests:
+
 ```bash
 cd blood
 blood test
 ```
+
+End-to-end tests, which run the program built above against a fake Studio:
+
+```bash
+cd tests
+blood build --release -o test-tools.exe
+blood test
+```
+
+`test-tools.exe bench` measures the same program.
 
 ## CLI
 
