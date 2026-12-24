@@ -26,6 +26,12 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Another implementation, such as the one in `blood/`, can run these scenarios too.
+fn studio_queue_bin() -> String {
+    std::env::var("STUDIO_QUEUE_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_studio-queue").to_string())
+}
+
 fn find_mock_studio_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut search_dirs: Vec<PathBuf> = Vec::new();
@@ -100,12 +106,9 @@ impl ProxyAgent {
         extra_env: &[(&str, &str)],
         configure: impl FnOnce(&mut Command),
     ) -> Self {
-        // Lets another implementation of the proxy, such as the one in `blood/`, run these scenarios.
-        let proxy_bin = std::env::var("STUDIO_QUEUE_TEST_BIN")
-            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_studio-queue").to_string());
         let mock_bin = find_mock_studio_bin();
 
-        let mut cmd = Command::new(proxy_bin);
+        let mut cmd = Command::new(studio_queue_bin());
         cmd.env("STUDIO_QUEUE_DIR", state_dir)
             .env("STUDIO_QUEUE_OWNER", owner)
             .env("STUDIO_QUEUE_CHILD_CMD", &mock_bin)
@@ -1647,17 +1650,45 @@ fn subagent_holds_play_until_edit_is_verified() {
 }
 
 #[cfg(windows)]
-#[test]
-fn ctrl_c_stops_play_and_releases_lock() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Some shells make their children ignore Ctrl-C, which a spawned `studio-queue` would inherit.
+#[cfg(windows)]
+fn allow_ctrl_c_in_children() {
     #[link(name = "kernel32")]
     extern "system" {
         fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
     }
-    // Some shells make their children ignore Ctrl-C, which the proxy would inherit.
     unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) };
+}
 
+/// Presses Ctrl-C for a process that has its own console, so that this test does not get it too.
+#[cfg(windows)]
+fn press_ctrl_c(pid: u32) {
+    let sent = Command::new(find_mock_studio_bin())
+        .args(["--ctrl-c", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "could not send Ctrl-C");
+}
+
+#[cfg(windows)]
+fn wait_for_exit(child: &mut Child, otherwise: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{otherwise}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_stops_play_and_releases_lock() {
+    use std::os::windows::process::CommandExt;
+    allow_ctrl_c_in_children();
     let dir = temp_dir("ctrl-c");
     let log = dir.join("calls.log");
     let log_str = log.to_string_lossy().to_string();
@@ -1672,19 +1703,8 @@ fn ctrl_c_stops_play_and_releases_lock() {
     );
     assert!(!response_is_error(&started));
 
-    let sent = Command::new(find_mock_studio_bin())
-        .args(["--ctrl-c", &a.child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success(), "could not send Ctrl-C");
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let status = loop {
-        if let Some(status) = a.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(std::time::Instant::now() < deadline, "proxy ignored Ctrl-C");
-        thread::sleep(Duration::from_millis(20));
-    };
+    press_ctrl_c(a.child.id());
+    let status = wait_for_exit(&mut a.child, "proxy ignored Ctrl-C");
     assert!(status.success(), "{status}");
 
     let q = StudioQueue::new(QueueConfig::with_state_dir(dir.clone()));
@@ -1692,5 +1712,84 @@ fn ctrl_c_stops_play_and_releases_lock() {
     assert!(fs::read_to_string(&log)
         .unwrap()
         .contains("\"is_start\":false"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_and_clear_show_and_free_a_held_studio() {
+    let dir = temp_dir("cli");
+    let run = |args: &[&str]| {
+        let output = Command::new(studio_queue_bin())
+            .args(args)
+            .env("STUDIO_QUEUE_DIR", &dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code().unwrap(), text)
+    };
+    assert_eq!(
+        run(&["status"]),
+        (0, "No active Roblox Studio queues.\n".to_string())
+    );
+
+    let mut a = ProxyAgent::spawn(&dir, "agent-A", &[]);
+    let mut b = ProxyAgent::spawn(&dir, "agent-B", &[]);
+    let play = json!({"is_start": true, "studio_id": "s1"});
+    assert!(!response_is_error(&a.call_tool(
+        1,
+        "start_stop_play",
+        play.clone()
+    )));
+    b.call_tool_async(1, "start_stop_play", play);
+    assert!(b.recv_timeout(Duration::from_millis(300)).is_none());
+
+    let (code, text) = run(&["status", "--studio", "s1"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("Holder: owner=agent-A") && text.contains("#1 owner=agent-B"));
+    let states: Vec<studio_queue::QueueState> =
+        serde_json::from_str(&run(&["status", "--json"]).1).unwrap();
+    assert_eq!(states[0].holder.as_ref().unwrap().pid, a.child.id());
+
+    let (code, text) = run(&["clear"]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("Cleared holder 'agent-A'") && text.contains("'s1'"),
+        "{text}"
+    );
+    let started = b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B takes over the cleared studio");
+    assert!(!response_is_error(&started));
+
+    assert_eq!(run(&["status", "--studio"]).0, 2);
+    assert_eq!(run(&["no-such-command"]).0, 2);
+    drop((a, b));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn watch_redraws_until_ctrl_c() {
+    use std::os::windows::process::CommandExt;
+    allow_ctrl_c_in_children();
+    let dir = temp_dir("watch");
+    let mut child = Command::new(studio_queue_bin())
+        .args(["watch", "--interval", "100"])
+        .env("STUDIO_QUEUE_DIR", &dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(600));
+    press_ctrl_c(child.id());
+    let status = wait_for_exit(&mut child, "watch ignored Ctrl-C");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut text).unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        text.matches("\x1b[2J\x1b[Hstudio-queue v").count() > 1,
+        "{text}"
+    );
+    assert!(text.ends_with("Stopped watching.\n"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }

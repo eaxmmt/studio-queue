@@ -120,7 +120,7 @@ pub struct QueueState {
     next_seq: u64 = 1,
 }
 
-priv fn QueueState.empty(studio: str) -> QueueState {
+pub fn QueueState.empty(studio: str) -> QueueState {
     QueueState {
         studio_id: studio.clone(), holder: .None, waiters: [], active_edits: [], active_ops: [], recent_edits: [],
     }

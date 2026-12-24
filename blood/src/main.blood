@@ -1,8 +1,6 @@
-/// Entry point of the Blood port. It only proxies; `status`, `watch`, `clear` and `doctor` stay in
-/// the Rust CLI, which reads the same state files.
+/// Entry point: the proxy, unless the first argument names another command. Commands and texts
+/// match the Rust CLI in `src/main.rs`.
 namespace studio_queue
-
-priv const VERSION: str = "0.1.0"
 
 /// `STUDIO_QUEUE_CHILD_ARGS`: a JSON array of strings, or words.
 priv fn child_args() -> Vec<str> needs { std.sys.Env } {
@@ -98,14 +96,22 @@ priv fn end_on_signal(events: std.sync.Channel<Event>) needs { std.sys.Signals, 
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let command = if args.is_empty() { "proxy" } else { args[0].clone() }
+    let rest: [str] = if args.len() > 1 { args.view_of()[1..] } else { [] }
     provide { Kernel32, std.tasks.PoolTasks } {
-        let mode = std.sys.Env.arg(1) ?? "proxy"
-        if mode == "proxy" { return serve() }
-        if mode == "--version" || mode == "-V" {
-            std.sys.Stdio.write_out("studio-queue-blood $VERSION\n") ?? ()
-            return 0
+        match command {
+            "proxy" => serve(),
+            "status" => run_status(rest),
+            "watch" => run_watch(rest),
+            "clear" => run_clear(rest),
+            "-h" | "--help" | "help" => { say("studio-queue $VERSION\n$USAGE"); 0 }
+            "-V" | "--version" | "version" => { say("studio-queue $VERSION"); 0 }
+            _ => {
+                std.sys.Stdio.eprintln("Unknown command: $command\n")
+                say("studio-queue $VERSION\n$USAGE")
+                2
+            }
         }
-        std.sys.Stdio.eprintln("usage: studio-queue-blood [proxy | --version]\nstatus, watch, clear and doctor are in the Rust studio-queue, which shares this queue.")
-        2
     }
 }

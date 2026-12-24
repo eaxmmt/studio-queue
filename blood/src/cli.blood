@@ -1,0 +1,207 @@
+/// The commands that look at or repair the queues from outside a proxy: `status`, `watch` and
+/// `clear`. Flags, texts and exit codes match `src/main.rs`.
+namespace studio_queue
+
+pub const VERSION: str = "0.1.0"
+
+pub const USAGE: str = "FIFO queue and MCP proxy for coordinating multiple AI agents sharing Roblox Studio.
+
+USAGE:
+  studio-queue [proxy]                      Run as an MCP stdio proxy (default)
+  studio-queue status [--studio <id>] [--json]
+                                            Inspect queue state once
+  studio-queue watch [--studio <id>] [--interval <ms>]
+                                            Live-updating terminal view of the queue
+  studio-queue clear [--studio <id>]        Force-clear active holder lock(s)
+  studio-queue doctor                       Check Roblox MCP setup and run a live proxy self-test
+  studio-queue --help | --version"
+
+/// Clears the terminal and moves to its top left.
+priv const CLEAR_SCREEN: str = "\u{1b}[2J\u{1b}[H"
+
+/// Prints a line. A reader that hung up is no reason to fail.
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The flags of one command, of which it accepts only those it names.
+priv struct Flags { studio: Option<str> = Option.None, json: bool = false, interval_ms: u64 = 500 }
+
+/// Fails with what to tell the user.
+priv fn Flags.parse(args: [str], accepted: str) -> Flags fails { BadFlag } {
+    let flags = Flags {}
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at].clone()
+        let value: Option<str> = if at + 1 < args.len() { .Some(args[at + 1].clone()) } else { .None }
+        if !lists(accepted, flag) { fail BadFlag { reason: "Unknown flag: $flag" } }
+        if flag == "--json" {
+            flags.json = true
+            at += 1
+            continue
+        }
+        if flag == "--studio" {
+            if value.is_none() { fail BadFlag { reason: "--studio requires a value" } }
+            flags.studio = move value
+        } else {
+            let parsed: Option<u64> = try std.num.parse_u64(value ?? "")
+            let .Some(ms) = parsed else {
+                fail BadFlag { reason: "--interval requires a millisecond integer" }
+            }
+            flags.interval_ms = std.num.clamp(ms, 100, 10_000)
+        }
+        at += 2
+    }
+    flags
+}
+
+priv struct BadFlag { reason: str }
+
+priv fn age(now: u64, then: u64) -> str {
+    let ms = since(now, then)
+    if ms < 1000 { return "${ms}ms" }
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+priv fn HoldKind.label(k: HoldKind) -> str { match k { .ManualPlay => "ManualPlay", .Playtest => "Playtest" } }
+priv fn EditScope.label(s: EditScope) -> str { match s { .Script => "Script", .Exclusive => "Exclusive" } }
+
+priv fn render_holder(h: Holder, now: u64, alive: bool, mut out: str) {
+    out.push("  Holder: owner=${h.owner_id} pid=${h.pid} kind=${h.kind.label()} held=${age(now, h.since_ms)} idle=${age(now, h.last_activity_ms)}")
+    let flags: Vec<str> = []
+    if h.needs_recovery { flags.push("needs_recovery") }
+    if !alive { flags.push("dead_pid") }
+    if !flags.is_empty() { out.push(" [${std.text.join(flags, ", ")}]") }
+    out.push("\n")
+}
+
+priv fn render_state(s: QueueState, now: u64, holder_alive: bool, mut out: str) {
+    out.push("Studio: ${s.studio_id}\n")
+    match s.holder {
+        .Some(h) => render_holder(h, now, holder_alive, mut out),
+        .None => out.push("  Holder: none\n"),
+    }
+    if s.waiters.is_empty() { out.push("  Waiters: none\n") } else { out.push("  Waiters (${s.waiters.len()}):\n") }
+    for i in 0..s.waiters.len() {
+        let w = s.waiters[i].clone()
+        let state = if w.timed_out_at_ms.is_some() { "grace" } else { "waiting" }
+        out.push("    #${i + 1} owner=${w.owner_id} pid=${w.pid} tool=${w.tool} state=$state waited=${age(now, w.enqueued_ms)}\n")
+    }
+    if !s.active_edits.is_empty() { out.push("  Active edits (${s.active_edits.len()}):\n") }
+    for e in s.active_edits { out.push("    owner=${e.owner_id} scope=${e.scope.label()} tool=${e.tool} target=${e.target}\n") }
+    if !s.active_ops.is_empty() { out.push("  Active runtime ops (${s.active_ops.len()}):\n") }
+    for o in s.active_ops { out.push("    owner=${o.owner_id} tool=${o.tool}\n") }
+    if !s.recent_edits.is_empty() { out.push("  Recent edits:\n") }
+    for back in 1..=std.num.min(s.recent_edits.len(), 3) {
+        let r = s.recent_edits[s.recent_edits.len() - back].clone()
+        out.push("    owner=${r.owner_id} ${r.target} (${r.tool}) ${age(now, r.finished_ms)} ago\n")
+    }
+}
+
+priv fn render(states: Vec<QueueState>) -> str needs { std.sys.Clock, std.sys.Process } {
+    if states.is_empty() { return "No active Roblox Studio queues.\n" }
+    let out = ""
+    let now = now_ms()
+    for s in states {
+        let alive = match s.holder { .Some(h) => pid_alive(h.pid), .None => false }
+        render_state(s, now, alive, mut out)
+    }
+    out
+}
+
+/// A queue for looking at others' state; it never holds or waits for anything itself.
+priv fn outside_queue() -> Queue needs { std.sys.Env, std.sys.Process } {
+    Queue { cfg: Config.from_env(), owner: "", pid: std.sys.Process.pid() }
+}
+
+priv fn load_states(q: Queue, studio: Option<str>) -> Vec<QueueState>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Kernel32 } fails { std.sys.IoError }
+{
+    match studio { .Some(id) => [q.inspect(id)?], .None => q.list_studios()? }
+}
+
+priv fn bad_usage(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    2
+}
+
+priv fn unreadable(e: std.sys.IoError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Failed to read the queue state: $e")
+    1
+}
+
+pub fn run_status(args: [str]) -> u8 needs { std.sys.Host, Kernel32 } {
+    let flags = Flags.parse(args, " --studio --json ") catch { BadFlag { reason } => { return bad_usage(reason) } }
+    let states = load_states(outside_queue(), flags.studio) catch { e => { return unreadable(e) } }
+    if flags.json { say(std.json.encode_pretty(states)) } else { let _ = try std.sys.Stdio.write_out(render(states)) }
+    0
+}
+
+pub fn run_watch(args: [str]) -> u8 needs { std.sys.Host, Kernel32 } {
+    let flags = Flags.parse(args, " --studio --interval ") catch { BadFlag { reason } => { return bad_usage(reason) } }
+    let q = outside_queue()
+    try {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term])?
+        defer std.sys.Signals.close(move watcher)?
+        while true {
+            let body = match (try load_states(q, flags.studio)) { .Ok(states) => render(states), .Err(e) => "$e\n" }
+            std.sys.Stdio.write_out("${CLEAR_SCREEN}studio-queue v$VERSION watch (Ctrl+C to quit)\nState dir: ${q.cfg.dir}\n\n$body")?
+            if std.sys.Signals.wait(watcher, .Some(flags.interval_ms * MS))?.is_some() { break }
+        }
+        say("\nStopped watching.")
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Stopped watching: $e")
+            1
+        }
+    }
+}
+
+pub fn run_clear(args: [str]) -> u8 needs { std.sys.Host, Kernel32 } {
+    let flags = Flags.parse(args, " --studio ") catch { BadFlag { reason } => { return bad_usage(reason) } }
+    let q = outside_queue()
+    try {
+        let ids: Vec<str> = match flags.studio {
+            .Some(id) => [id.clone()],
+            .None => [s.studio_id.clone() for s in q.list_studios()?],
+        }
+        if ids.is_empty() { say("No studios to clear.") }
+        for id in ids {
+            match q.force_clear_holder(id)? {
+                .Some(h) => say("Cleared holder '${h.owner_id}' (pid ${h.pid}) for studio '$id'."),
+                .None => say("No holder active for studio '$id'."),
+            }
+        }
+        0
+    } catch { e => unreadable(e) }
+}
+
+test "flags are parsed, limited and refused by name" {
+    let args: Vec<str> = ["--studio", "s1", "--interval", "5"]
+    let flags = Flags.parse(args, " --studio --interval ")?
+    assert (flags.studio ?? "") == "s1"
+    assert flags.interval_ms == 100
+    let refused = try Flags.parse(args, " --studio ")
+    assert refused is .Err(e) && e.reason == "Unknown flag: --interval"
+    let short: Vec<str> = ["--studio"]
+    assert (try Flags.parse(short, " --studio ")).is_err()
+}
+
+test "a queue is shown with its holder, line and work" {
+    let s = QueueState.empty("s1")
+    s.holder = .Some(Holder {
+        owner_id: "a", pid: 7, kind: .ManualPlay, since_ms: 0, last_activity_ms: 9_500, last_probe_ms: .None,
+        needs_recovery: true, last_recovery_ms: .None,
+    })
+    s.waiters.push(test_waiter("b", 1))
+    s.recent_edits.push(EditRecord { owner_id: "c", tool: "multi_edit", target: "Main", finished_ms: 8_000 })
+    let out = ""
+    render_state(s, 10_000, false, mut out)
+    assert out == "Studio: s1
+  Holder: owner=a pid=7 kind=ManualPlay held=10.0s idle=500ms [needs_recovery, dead_pid]
+  Waiters (1):
+    #1 owner=b pid=1 tool=multi_edit state=grace waited=10.0s
+  Recent edits:
+    owner=c Main (multi_edit) 2.0s ago
+"
+}
