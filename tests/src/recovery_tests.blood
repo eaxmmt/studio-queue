@@ -127,3 +127,35 @@ test "a replaced proxy of the same agent leaves its successor's Play alone" {
         assert play_calls(calls_in(log)) == "start"
     }
 }
+
+test "a client that sends protocol fields has its Play stopped when it hangs up" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        a.modernize()?
+        a.play()?
+        a.hang_up()?
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert play_calls(calls_in(log)) == "start stop"
+    }
+}
+
+test "a client that sends protocol fields recovers Studio from a crashed holder" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let vars: Vec<(str, str)> = [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+            ("STUDIO_QUEUE_WAIT_MS", "3000"),
+        ]
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+        defer Agent.kill(move b)
+        b.modernize()?
+        crash_during_play(dir, vars.view_of())?
+        b.play()?
+        assert_no_violations(shared)?
+    }
+}

@@ -73,7 +73,13 @@ priv fn Answer.of(doc: std.json.Doc) -> Answer {
 }
 
 /// A proxy and the client end of its pipes.
-pub linear struct Agent { child: std.sys.IoChild, lines: Lines, last_id: u64 }
+pub linear struct Agent {
+    child: std.sys.IoChild,
+    lines: Lines,
+    last_id: u64,
+    /// The protocol fields to send with each tool call, as a JSON member starting with a comma.
+    meta: str,
+}
 
 /// Starts a proxy for `owner` in front of a fake Studio.
 pub fn Agent.spawn(dir: str, owner: str, vars: [(str, str)]) -> Agent needs { Rig } fails { std.sys.IoError } {
@@ -85,7 +91,15 @@ pub fn Agent.spawn(dir: str, owner: str, vars: [(str, str)]) -> Agent needs { Ri
     ]
     for v in vars { all.push(v.clone()) }
     let child = start(command_in(dir, [], all.view_of()))?
-    Agent { child: move child, lines: Lines {}, last_id: 0 }
+    Agent { child: move child, lines: Lines {}, last_id: 0, meta: "" }
+}
+
+/// Makes the agent talk as clients do since MCP 2026-07-28: every request has the protocol fields,
+/// starting with the one for the tools.
+pub fn Agent.modernize(mut a: Agent) needs { Rig } fails { std.sys.IoError } {
+    a.meta = r#","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"agent","version":"1"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}},"progressToken":1}"#
+    let id = a.request("tools/list", "{${a.meta[1..]}}")?
+    a.answer(id).must_pass()
 }
 
 pub fn Agent.pid(a: Agent) -> u32 { a.child.pid() }
@@ -99,7 +113,7 @@ pub fn Agent.request(mut a: Agent, method: str, params: str) -> u64 fails { std.
 
 /// Calls `tool` without waiting for its answer.
 pub fn Agent.begin(mut a: Agent, tool: str, args: str) -> u64 fails { std.sys.IoError } {
-    a.request("tools/call", "{\"name\":\"$tool\",\"arguments\":$args}")?
+    a.request("tools/call", "{\"name\":\"$tool\",\"arguments\":$args${a.meta}}")?
 }
 
 pub fn Agent.cancel(mut a: Agent, id: u64) fails { std.sys.IoError } {
@@ -157,7 +171,7 @@ pub fn must_end(mut c: std.sys.IoChild) needs { Rig } fails { std.sys.IoError } 
 
 /// Ends the proxy at once, without letting it clean up.
 pub fn Agent.kill(move a: Agent) needs { std.sys.Process } {
-    let Agent { child, lines: _, last_id: _ } = move a
+    let Agent { child, lines: _, last_id: _, meta: _ } = move a
     child.abort()
 }
 

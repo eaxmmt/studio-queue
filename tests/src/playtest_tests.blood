@@ -103,3 +103,18 @@ test "a subagent holds Play until Studio is back in Edit mode" {
         assert inspect(dir, "s1")?.holder.is_none()
     }
 }
+
+test "a playtest works for a client that sends protocol fields with each request" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        a.modernize()?
+        let passed = a.call("playtest", r#"{"studio_id":"s1","wait_seconds":0,"steps":[{"action":"luau","code":"print('hello')"}]}"#)?
+        passed.must_pass()
+        assert passed.text.contains("1. luau (Server): ok")
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert play_calls(calls_in(log)) == "start stop"
+    }
+}

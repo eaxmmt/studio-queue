@@ -84,6 +84,8 @@ pub struct Proxy {
     /// Studios this proxy may have left in Play mode.
     priv held: Vec<str> = [],
     priv next_ask: u64 = 1,
+    /// What to add to the params of the proxy's own requests: see [[protocol_fields]].
+    priv fields: str = "",
     /// When to send the next heartbeat; `0` while there is nothing to keep alive.
     priv beat_due: u64 = 0,
 }
@@ -117,7 +119,7 @@ priv fn Proxy.ask(mut p: Proxy, tool: str, args: str) -> str {
     let id = "$ASK_PREFIX${p.next_ask}"
     p.next_ask += 1
     push_line(mut p.to_upstream,
-        "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}")
+        "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args${p.fields}}}")
     id
 }
 
@@ -366,7 +368,23 @@ priv fn Proxy.wait_in_line(mut p: Proxy, mut c: Call, now: u64, b: Busy) -> bool
 
 priv enum Route { Blank, Forward, ToolsList(str), Cancel(str), Queue(Call) }
 
-priv fn route(line: [u8], observer: bool) -> Route {
+/// The protocol fields that each request needs since MCP 2026-07-28, as a JSON member starting with a
+/// comma, taken from a client's request; `""` if it has none, as with older clients. The rest of its
+/// `_meta`, such as a progress token, is about that request alone.
+priv fn protocol_fields(params: Option<std.json.DocNode>) -> str {
+    let .Some(node) = params else { return "" }
+    let .Some(meta) = node.get("_meta") else { return "" }
+    let .Some(version) = meta.get("io.modelcontextprotocol/protocolVersion") else { return "" }
+    let client = match meta.get("io.modelcontextprotocol/clientInfo") {
+        .Some(info) => ",\"io.modelcontextprotocol/clientInfo\":${info.encode()}",
+        .None => "",
+    }
+    // No capabilities, because the proxy could not answer a question from Studio.
+    ",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":${version.encode()}$client,\"io.modelcontextprotocol/clientCapabilities\":{}}"
+}
+
+/// Decides what to do with a client's message, and keeps the [[protocol_fields]] of a request.
+priv fn route(line: [u8], observer: bool, mut fields: str) -> Route {
     if std.bytes.trim_ascii(line).is_empty() { return .Blank }
     let .Ok(doc) = (try std.json.Doc.parse_bytes(line)) else { return .Forward }
     let msg = Option.Some(doc.root())
@@ -377,6 +395,8 @@ priv fn route(line: [u8], observer: bool) -> Route {
         return match target.get("requestId") { .Some(id) => .Cancel(id.encode()), .None => .Forward }
     }
     let .Some(id) = doc.root().get("id") else { return .Forward }
+    // A client may probe with a new protocol and then fall back to an old one, so the last one counts.
+    if !method.is_empty() { fields = protocol_fields(params) }
     if method == "tools/list" { return .ToolsList(id.encode()) }
     if method != "tools/call" { return .Forward }
     let tool = arg_str(params, "name") ?? ""
@@ -393,7 +413,7 @@ priv fn route(line: [u8], observer: bool) -> Route {
 }
 
 pub fn Proxy.from_client(mut p: Proxy, move line: Vec<u8>) needs { ProxyIo } {
-    match move route(line, p.observer) {
+    match move route(line, p.observer, mut p.fields) {
         .Blank => (),
         .Forward => push_line(mut p.to_upstream, line),
         .ToolsList(key) => {
@@ -759,4 +779,18 @@ test "the playtest tool is added to tools/list once" {
     assert once == std.bytes.of_str(r#"{"id":1,"result":{"tools":[{"name":"a"},{"name":"playtest"}],"next":null}}"#)
     let twice = with_result_item(once.clone(), "tools", r#"{"name":"playtest"}"#, "playtest")
     assert twice == once
+}
+
+test "the proxy's own requests take only the protocol fields from the client's last request" {
+    let fields = ""
+    let modern = r#"{"id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}},"progressToken":7}}}"#
+    let wanted = r#","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+    let _ = route(std.bytes.of_str(modern), false, mut fields)
+    assert fields == wanted
+    // Neither a notification nor a response says anything about the protocol.
+    let _ = route(std.bytes.of_str(r#"{"method":"notifications/cancelled","params":{"requestId":1}}"#), false, mut fields)
+    let _ = route(std.bytes.of_str(r#"{"id":2,"result":{}}"#), false, mut fields)
+    assert fields == wanted
+    let _ = route(std.bytes.of_str(r#"{"id":3,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#), false, mut fields)
+    assert fields == ""
 }

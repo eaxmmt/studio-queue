@@ -28,6 +28,8 @@ priv struct Mock {
     fail_play_stop_file: str,
     edit_delay_ms: i64,
     op_delay_ms: i64,
+    /// Set once a request carried the protocol fields. Like Studio, every later one then needs them.
+    modern: bool = false,
     /// Used without a `shared_file`.
     local: StudioState = StudioState {},
 }
@@ -199,6 +201,16 @@ priv fn Mock.answer(mut m: Mock, request: std.json.DocNode) -> Option<str> needs
     .Some(result)
 }
 
+/// Whether `request` has the protocol fields that clients send since MCP 2026-07-28.
+priv fn has_protocol_fields(request: std.json.DocNode) -> bool {
+    let .Some(params) = request.get("params") else { return false }
+    let .Some(meta) = params.get("_meta") else { return false }
+    let .Some(can) = meta.get("io.modelcontextprotocol/clientCapabilities") else { return false }
+    can.is_object() && !text_at(meta, "io.modelcontextprotocol/protocolVersion").is_empty()
+}
+
+priv const MISSING_FIELDS: str = r#"{"code":-32602,"message":"request _meta is missing or has malformed required fields"}"#
+
 priv fn Mock.serve(mut m: Mock) needs { MockIo } fails { std.sys.IoError } {
     let lines = Lines {}
     while std.sys.Stdio.read_in(mut lines.buf)? > 0 {
@@ -206,6 +218,12 @@ priv fn Mock.serve(mut m: Mock) needs { MockIo } fails { std.sys.IoError } {
             let .Some(doc) = parse_line(line) else { continue }
             let request = doc.root()
             let .Some(id) = request.get("id") else { continue }
+            let complete = has_protocol_fields(request)
+            m.modern = m.modern || complete
+            if m.modern && !complete {
+                std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":$MISSING_FIELDS}\n")?
+                continue
+            }
             let .Some(result) = m.answer(request)? else { continue }
             std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result}\n")?
         }
