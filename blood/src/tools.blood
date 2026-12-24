@@ -27,8 +27,9 @@ pub fn is_observer_read(name: str, args: Option<std.json.DocNode>) -> bool {
     if name != "screen_capture" { return false }
     let .Some(node) = args else { return true }
     if !node.is_object() { return false }
+    // Anything else, such as a camera position, would disturb the session.
     let fields = node.fields()
-    while fields.next(node) is .Some(f) { if !f.key_eq("studio_id") { return false } }
+    while fields.next(node) is .Some(f) { if !lists(" studio_id capture_id datamodel_type ", f.key_str()) { return false } }
     true
 }
 

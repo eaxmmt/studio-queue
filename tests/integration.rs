@@ -1619,26 +1619,27 @@ fn observer_reads_during_play_but_mutations_wait() {
         "start_stop_play",
         json!({"studio_id":"s","is_start":true})
     )));
-    for (i, name) in [
-        "skill",
-        "get_console_output",
-        "search_game_tree",
-        "inspect_instance",
-        "screen_capture",
+    let plain = json!({"studio_id":"s"});
+    let shot = json!({"studio_id":"s","capture_id":"c","datamodel_type":"Client"});
+    for (i, (name, args)) in [
+        ("skill", plain.clone()),
+        ("get_console_output", plain.clone()),
+        ("search_game_tree", plain.clone()),
+        ("inspect_instance", plain),
+        ("screen_capture", shot),
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
-        assert!(!response_is_error(&b.call_tool(
-            i as i64 + 2,
-            name,
-            json!({"studio_id":"s"})
-        )));
+        assert!(!response_is_error(&b.call_tool(i as i64 + 2, name, args)));
     }
     let state = inspect(&dir, "s");
     assert!(state.waiters.is_empty() && state.active_ops.is_empty());
     for (i, (name, args)) in [
-        ("screen_capture", json!({"studio_id":"s","camera":true})),
+        (
+            "screen_capture",
+            json!({"studio_id":"s","camera_position":[0,9,0]}),
+        ),
         ("screen_capture", json!({"studio_id":"s","video":true})),
         ("open_cloud_invoke", json!({"studio_id":"s"})),
         ("subagent", json!({"studio_id":"s"})),
