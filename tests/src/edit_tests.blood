@@ -1,0 +1,140 @@
+/// Edits and other running calls, which keep Play and each other waiting.
+namespace studio_queue_tests
+
+priv const EDIT_COMBAT: str = r#"{"studio_id":"s1","file_path":"game.ServerScriptService.Combat","edits":[]}"#
+
+test "Play waits for an edit to settle and names it" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let editor = Agent.spawn(dir, "agent-editor", [("MOCK_EDIT_DELAY_MS", "250"), ("STUDIO_QUEUE_EDIT_SETTLE_MS", "300")])?
+        defer Agent.kill(move editor)
+        let tester = Agent.spawn(dir, "agent-tester", [("STUDIO_QUEUE_EDIT_SETTLE_MS", "300")])?
+        defer Agent.kill(move tester)
+        editor.warm_up()?
+        tester.warm_up()?
+        let edit = editor.begin("multi_edit", r#"{"studio_id":"s1","file_path":"Server/Combat.luau","edits":[]}"#)?
+        pause(80)
+        let started = std.sys.Clock.now()
+        let played = tester.call("start_stop_play", PLAY)?
+        let waited = elapsed_ms(started)
+        played.must_pass()
+        std.test.assert_msg(waited >= 350, "Play waited only $waited ms")
+        assert played.text.contains("[studio-queue] Recent edits by other agents:")
+        assert played.text.contains("Server/Combat.luau")
+        editor.answer(edit).must_pass()
+    }
+}
+
+test "Play never starts during a slow edit, but keeps its place in line" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let editor = Agent.spawn(dir, "agent-editor", [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("MOCK_EDIT_DELAY_MS", "900"),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+        ])?
+        defer Agent.kill(move editor)
+        let tester = Agent.spawn(dir, "agent-tester", [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+            ("STUDIO_QUEUE_MAX_EDIT_WAIT_MS", "220"),
+            ("STUDIO_QUEUE_WAIT_MS", "5000"),
+            ("STUDIO_QUEUE_RETRY_GRACE_MS", "15000"),
+        ])?
+        defer Agent.kill(move tester)
+        editor.warm_up()?
+        tester.warm_up()?
+        let edit = editor.begin("multi_edit", EDIT_COMBAT)?
+        pause(80)
+        tester.call("start_stop_play", PLAY)?.must_fail()
+        let state = inspect(dir, "s1")?
+        assert state.holder.is_none()
+        assert state.waiters.find_index({ w => w.owner_id == "agent-tester" && w.timed_out_at_ms.is_some() }).is_some()
+
+        editor.answer(edit).must_pass()
+        tester.play()?
+        tester.stop()?
+        assert_no_violations(shared)?
+    }
+}
+
+test "edits to one script take turns, edits to others do not wait" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let vars: Vec<(str, str)> = [("MOCK_SHARED_STATE_FILE", shared.clone()), ("MOCK_EDIT_DELAY_MS", "300")]
+        let a = Agent.spawn(dir, "agent-A", vars.view_of())?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+        defer Agent.kill(move b)
+        let c = Agent.spawn(dir, "agent-C", vars.view_of())?
+        defer Agent.kill(move c)
+        a.warm_up()?
+        b.warm_up()?
+        c.warm_up()?
+        let started = std.sys.Clock.now()
+        let for_a = a.begin("multi_edit", EDIT_COMBAT)?
+        pause(50)
+        // The same script as A's, spelled in another way.
+        let for_b = b.begin("multi_edit", r#"{"studio_id":"s1","file_path":"ServerScriptService/Combat","edits":[]}"#)?
+        let for_c = c.begin("multi_edit", r#"{"studio_id":"s1","file_path":"ServerScriptService.Shop","edits":[]}"#)?
+        a.answer(for_a).must_pass()
+        c.answer(for_c).must_pass()
+        let c_took = elapsed_ms(started)
+        b.answer(for_b).must_pass()
+        let b_took = elapsed_ms(started)
+        std.test.assert_msg(b_took >= 520, "B finished after $b_took ms, so it did not wait for A")
+        std.test.assert_msg(c_took < b_took, "C took $c_took ms, B $b_took ms")
+        assert_no_violations(shared)?
+    }
+}
+
+test "Play waits for a call that is still running" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_SHARED_STATE_FILE", shared.clone()), ("MOCK_RUNTIME_OP_DELAY_MS", "400")])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [("MOCK_SHARED_STATE_FILE", shared.clone())])?
+        defer Agent.kill(move b)
+        a.warm_up()?
+        b.warm_up()?
+        let capture = a.begin("screen_capture", r#"{"studio_id":"s1","capture_id":"shot1"}"#)?
+        pause(80)
+        let started = std.sys.Clock.now()
+        b.play()?
+        let waited = elapsed_ms(started)
+        std.test.assert_msg(waited >= 240, "Play waited only $waited ms")
+        a.answer(capture).must_pass()
+        assert_no_violations(shared)?
+    }
+}
+
+test "a long edit is kept alive past the time after which a silent one is dropped" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let vars: Vec<(str, str)> = [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("MOCK_EDIT_DELAY_MS", "650"),
+            ("STUDIO_QUEUE_MAX_HOLD_MS", "300"),
+            ("STUDIO_QUEUE_IDLE_HOLD_MS", "200"),
+            ("STUDIO_QUEUE_EDIT_SETTLE_MS", "50"),
+            ("STUDIO_QUEUE_MAX_EDIT_WAIT_MS", "2000"),
+        ]
+        let editor = Agent.spawn(dir, "agent-editor", vars.view_of())?
+        defer Agent.kill(move editor)
+        let tester = Agent.spawn(dir, "agent-tester", vars.view_of())?
+        defer Agent.kill(move tester)
+        editor.warm_up()?
+        tester.warm_up()?
+        let edit = editor.begin("multi_edit", EDIT_COMBAT)?
+        pause(380)
+        assert inspect_with(dir, "s1", [("STUDIO_QUEUE_MAX_HOLD_MS", "300")])?.active_edits.len() == 1
+        tester.play()?
+        editor.answer(edit).must_pass()
+        tester.stop()?
+        assert_no_violations(shared)?
+    }
+}

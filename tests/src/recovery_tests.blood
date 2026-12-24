@@ -1,0 +1,129 @@
+/// Proxies that end, crash or fall silent while Studio plays.
+namespace studio_queue_tests
+
+/// Starts Play for `agent-A` and then kills its proxy.
+priv fn crash_during_play(dir: str, vars: [(str, str)]) needs { Rig } fails { std.sys.IoError } {
+    let a = Agent.spawn(dir, "agent-A", vars)?
+    let played = try a.play()
+    Agent.kill(move a)
+    played?
+}
+
+test "a crashed holder is not dropped before Studio is stopped" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let vars: Vec<(str, str)> = [("MOCK_SHARED_STATE_FILE", shared.clone()), ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100")]
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+        defer Agent.kill(move b)
+        crash_during_play(dir, vars.view_of())?
+        assert inspect(dir, "s1")?.holder is .Some(h) && h.owner_id == "agent-A" && h.needs_recovery
+        // The fake Studio still plays, so B has to stop it first.
+        b.play()?
+        assert_no_violations(shared)?
+    }
+}
+
+test "a crashed holder whose Studio already stopped makes way" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        crash_during_play(dir, [])?
+        b.play()?
+    }
+}
+
+test "an agent that hangs up stops its Play first" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        a.play()?
+        a.hang_up()?
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert play_calls(calls_in(log)) == "start stop"
+    }
+}
+
+test "Ctrl-C stops Play and frees the studio" {
+    provide { std.sys.Host, Kernel32 } {
+        allow_ctrl_c_in_children()
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        a.play()?
+        press_ctrl_c(a.pid())?
+        must_end(mut a.child)?
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert play_calls(calls_in(log)) == "start stop"
+    }
+}
+
+test "a holder that cannot stop Play keeps the studio until another agent recovers it" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let stuck = "$dir/stuck.flag"
+        let vars: Vec<(str, str)> = [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("MOCK_FAIL_PLAY_STOP_FILE", stuck.clone()),
+            ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+        ]
+        let a = Agent.spawn(dir, "agent-A", vars.view_of())?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+        defer Agent.kill(move b)
+        let impatient: Vec<(str, str)> = vars.clone()
+        impatient.push(("STUDIO_QUEUE_WAIT_MS", "350"))
+        let c = Agent.spawn(dir, "agent-C", impatient.view_of())?
+        defer Agent.kill(move c)
+        a.play()?
+
+        std.sys.write_text(stuck, "")?
+        a.call("start_stop_play", STOP)?.must_fail()
+        assert inspect(dir, "s1")?.holder is .Some(h) && h.owner_id == "agent-A" && h.needs_recovery
+        c.call("start_stop_play", PLAY)?.must_fail()
+
+        std.sys.Fs.remove(stuck)?
+        b.play()?
+        b.stop()?
+        assert_no_violations(shared)?
+    }
+}
+
+/// Takes the lease away from the current holder, as if it had gone silent.
+priv fn force_recovery(dir: str) needs { Rig } fails { std.sys.IoError, std.Malformed } {
+    let lock = std.sys.Fs.open("$dir/s1.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let healthy = r#""needs_recovery": false"#
+    let state = std.sys.Fs.read_text("$dir/s1.json")?
+    std.test.assert_msg(state.contains(healthy), "no healthy holder in $state")
+    std.sys.write_text("$dir/s1.json", state.replace(healthy, r#""needs_recovery": true"#))?
+}
+
+test "a replaced proxy of the same agent leaves its successor's Play alone" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/old.log"
+        let old = Agent.spawn(dir, "thread", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move old)
+        let new = Agent.spawn(dir, "thread", [])?
+        defer Agent.kill(move new)
+        let playtest = old.begin("playtest", r#"{"studio_id":"s1","wait_seconds":2}"#)?
+        let _ = wait_for_holder(dir, "s1", true)?
+        let play = new.begin("start_stop_play", PLAY)?
+        assert new.answer_within(200).is_none()
+        force_recovery(dir)?
+        new.answer(play).must_pass()
+        let lost = old.answer(playtest)
+        lost.must_fail()
+        assert lost.text.contains("lost")
+        old.hang_up()?
+        assert inspect(dir, "s1")?.holder is .Some(h) && h.pid == new.pid() && !h.needs_recovery
+        assert play_calls(calls_in(log)) == "start"
+    }
+}

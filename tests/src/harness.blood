@@ -160,12 +160,14 @@ pub fn Agent.play(mut a: Agent) needs { Rig } fails { std.sys.IoError } { a.call
 pub fn Agent.stop(mut a: Agent) needs { Rig } fails { std.sys.IoError } { a.call("start_stop_play", STOP)?.must_pass() }
 
 /// Closes the proxy's input, as a client that is done does, and waits for it to end by itself.
-pub fn Agent.hang_up(move a: Agent) needs { Rig } fails { std.sys.IoError } {
-    let Agent { child, lines: _, last_id: _ } = move a
-    child.close_stdin()
-    let ended = try child.wait_within(EXIT_MS * 1_000_000)
-    child.abort()
-    std.test.assert_msg(ended? == .Some(.Code(0)), "the proxy did not end well after its input closed")
+pub fn Agent.hang_up(mut a: Agent) needs { Rig } fails { std.sys.IoError } {
+    a.child.close_stdin()
+    must_end(mut a.child)?
+}
+
+/// Waits for the process to end by itself, and with success.
+pub fn must_end(mut c: std.sys.IoChild) needs { Rig } fails { std.sys.IoError } {
+    std.test.assert_msg(c.wait_within(EXIT_MS * 1_000_000)? == .Some(.Code(0)), "the process did not end well")
 }
 
 /// Ends the proxy at once, without letting it clean up.

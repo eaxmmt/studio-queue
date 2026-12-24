@@ -1,0 +1,71 @@
+/// The commands other than the proxy itself.
+namespace studio_queue_tests
+
+priv fn run(dir: str, args: [str]) -> std.sys.Output needs { Rig } fails { std.sys.IoError } {
+    std.sys.Process.run_status(command_in(dir, args, []))?
+}
+
+test "status and clear show and free a held studio" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let empty = run(dir, ["status"])?
+        assert empty.status == .Code(0) && empty.stdout == "No active Roblox Studio queues.\n"
+
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        a.play()?
+        let for_b = b.begin("start_stop_play", PLAY)?
+        assert b.answer_within(300).is_none()
+        let shown = run(dir, ["status", "--studio", "s1"])?
+        assert shown.status == .Code(0)
+        assert shown.stdout.contains("Holder: owner=agent-A") && shown.stdout.contains("#1 owner=agent-B")
+        assert inspect(dir, "s1")?.holder is .Some(h) && h.pid == a.pid()
+
+        let cleared = run(dir, ["clear"])?
+        assert cleared.status == .Code(0)
+        assert cleared.stdout.contains("Cleared holder 'agent-A'") && cleared.stdout.contains("'s1'")
+        b.answer(for_b).must_pass()
+    }
+}
+
+test "wrong arguments are refused" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        assert run(dir, ["status", "--studio"])?.status == .Code(2)
+        assert run(dir, ["no-such-command"])?.status == .Code(2)
+    }
+}
+
+test "watch redraws until Ctrl-C" {
+    provide { std.sys.Host, Kernel32 } {
+        allow_ctrl_c_in_children()
+        let child = start(command_in(new_dir()?, ["watch", "--interval", "100"], []))?
+        defer child.abort()
+        pause(600)
+        press_ctrl_c(child.pid())?
+        must_end(mut child)?
+        let out = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut out, 1_000_000_000)? > 0 {}
+        let text = out.to_str()?
+        assert text.split("\u{1b}[2J\u{1b}[Hstudio-queue v").len() > 2
+        assert text.ends_with("Stopped watching.\n")
+    }
+}
+
+test "doctor finds the newest Studio without its batch file" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let versions = "$dir\\Roblox\\Versions"
+        std.sys.Fs.make_dir_all("$versions\\old")?
+        std.sys.Fs.make_dir_all("$versions\\new")?
+        std.sys.write_text("$versions\\old\\StudioMCP.exe", "")?
+        std.sys.Fs.set_times("$versions\\old\\StudioMCP.exe", .Omit, .At(std.time.Timestamp { ns: 0 }))?
+        let _ = std.sys.Fs.copy_file(MOCK, "$versions\\new\\StudioMCP.exe")?
+        let cmd = command_in(dir, ["doctor"], [("LOCALAPPDATA", dir.clone()), ("MOCK_SERVE", "1")])
+        let out = std.sys.Process.run_status(cmd)?
+        std.test.assert_msg(out.status == .Code(0), "${out.stdout}${out.stderr}")
+        assert out.stdout.contains("new\\StudioMCP.exe")
+    }
+}

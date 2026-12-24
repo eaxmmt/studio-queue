@@ -1,0 +1,105 @@
+/// The `playtest` tool, and Studio's own `subagent`, which also plays.
+namespace studio_queue_tests
+
+priv const PLAYTEST: str = r#"{"studio_id":"s1","wait_seconds":0,"include_console":false}"#
+
+test "a playtest runs its steps, reports errors and always stops Play" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        let listed = a.request("tools/list", "{}")?
+        assert a.answer(listed).raw.contains(r#""name":"playtest""#)
+
+        let passed = a.call("playtest", r#"{"studio_id":"s1","wait_seconds":0,"steps":[
+            {"action":"luau","code":"print('hello')","datamodel_type":"Server"},
+            {"action":"screenshot","capture_id":"shot1"}
+        ],"include_console":true,"console_filter":"errors"}"#.replace("\n", ""))?
+        passed.must_pass()
+        assert passed.text.contains("Playtest passed")
+        assert passed.text.contains("Error: Attempt to index nil (x2)")
+        assert !passed.text.contains("Info: Booted")
+        assert passed.raw.contains(r#""type":"image""#) && passed.raw.contains(r#""data":"iVBORw0KGgo=""#)
+
+        a.call("playtest", r#"{"studio_id":"s1","wait_seconds":0,"steps":[{"action":"luau","code":"FAIL_LUAU","datamodel_type":"Server"}]}"#)?.must_fail()
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert play_calls(calls_in(log)) == "start stop start stop"
+    }
+}
+
+/// The logged `start_stop_play` calls, in order.
+priv fn play_calls(log: str) -> str {
+    let out: Vec<str> = []
+    for line in log.lines() {
+        if !line.contains("|start_stop_play|") { continue }
+        out.push(if line.contains(r#""is_start":true"#) { "start" } else { "stop" })
+    }
+    std.text.join(out, " ")
+}
+
+test "two playtests of one agent run one after the other" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        let first = a.begin("playtest", r#"{"studio_id":"s1","wait_seconds":0.15,"steps":[{"action":"luau","code":"FIRST","datamodel_type":"Server"}]}"#)?
+        let second = a.begin("playtest", r#"{"studio_id":"s1","wait_seconds":0.15,"steps":[{"action":"luau","code":"SECOND","datamodel_type":"Server"}]}"#)?
+        a.answer(first).must_pass()
+        a.answer(second).must_pass()
+        assert play_calls(calls_in(log)) == "start stop start stop"
+    }
+}
+
+test "a playtest without a studio is refused before it reaches Studio" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let log = "$dir/calls.log"
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_LOG_FILE", log.clone())])?
+        defer Agent.kill(move a)
+        let refused = a.call("playtest", r#"{"wait_seconds":0}"#)?
+        refused.must_fail()
+        assert refused.text.contains("studio_id")
+        assert calls_in(log) == ""
+    }
+}
+
+test "a playtest that cannot stop Play says so and keeps the studio until it is recovered" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let shared = "$dir/shared.json"
+        let stuck = "$dir/stuck.flag"
+        std.sys.write_text(stuck, "")?
+        let vars: Vec<(str, str)> = [
+            ("MOCK_SHARED_STATE_FILE", shared.clone()),
+            ("MOCK_FAIL_PLAY_STOP_FILE", stuck.clone()),
+            ("STUDIO_QUEUE_PROBE_INTERVAL_MS", "100"),
+        ]
+        let a = Agent.spawn(dir, "agent-A", vars.view_of())?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", vars.view_of())?
+        defer Agent.kill(move b)
+        let failed = a.call("playtest", PLAYTEST)?
+        failed.must_fail()
+        assert failed.text.contains("completed with errors") && failed.text.contains("failed to stop Play mode")
+        assert inspect(dir, "s1")?.holder is .Some(h) && h.needs_recovery
+
+        std.sys.Fs.remove(stuck)?
+        b.call("playtest", PLAYTEST)?.must_pass()
+        assert inspect(dir, "s1")?.holder.is_none()
+        assert_no_violations(shared)?
+    }
+}
+
+test "a subagent holds Play until Studio is back in Edit mode" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "agent-A", [("MOCK_RUNTIME_OP_DELAY_MS", "700")])?
+        defer Agent.kill(move a)
+        let id = a.begin("subagent", r#"{"studio_id":"s1"}"#)?
+        assert wait_for_holder(dir, "s1", false)?.kind == "playtest"
+        a.answer(id).must_pass()
+        assert inspect(dir, "s1")?.holder.is_none()
+    }
+}

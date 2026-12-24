@@ -194,3 +194,35 @@ test "an agent cannot stop another agent's Play" {
         b.answer(for_b).must_pass()
     }
 }
+
+test "an observer reads during another agent's Play but does not change anything" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let a = Agent.spawn(dir, "thread:one", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "thread:two", [("STUDIO_QUEUE_OBSERVER", "1")])?
+        defer Agent.kill(move b)
+        a.play()?
+        for tool in ["skill", "get_console_output", "search_game_tree", "inspect_instance"] {
+            b.call(tool, r#"{"studio_id":"s1"}"#)?.must_pass()
+        }
+        b.call("screen_capture", r#"{"studio_id":"s1","capture_id":"c","datamodel_type":"Client"}"#)?.must_pass()
+        let state = inspect(dir, "s1")?
+        assert state.waiters.is_empty() && state.active_ops.is_empty()
+
+        for (tool, args) in [
+            ("screen_capture", r#"{"studio_id":"s1","camera_position":[0,9,0]}"#),
+            ("screen_capture", r#"{"studio_id":"s1","video":true}"#),
+            ("open_cloud_invoke", r#"{"studio_id":"s1"}"#),
+            ("subagent", r#"{"studio_id":"s1"}"#),
+            ("start_stop_play", STOP),
+        ] {
+            let id = b.begin(tool, args)?
+            std.test.assert_msg(b.answer_within(150).is_none(), "$tool did not wait")
+            b.cancel(id)?
+        }
+        a.hang_up()?
+        b.call("subagent", r#"{"studio_id":"s1"}"#)?.must_pass()
+        assert inspect(dir, "s1")?.holder.is_none()
+    }
+}
