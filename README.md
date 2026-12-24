@@ -24,6 +24,22 @@ cargo install --git https://github.com/eaxmmt/studio-queue
 Point your MCP client's Roblox Studio server command at `target/release/studio-queue` (or `studio-queue.exe` on Windows).
 
 
+### Blood version
+
+`blood/` holds a port to [Blood](https://github.com/anomalyco/blood) with the same proxy and commands. It is Windows only and builds with Blood 0.0.21:
+
+```bash
+cd blood
+blood build --release -o studio-queue.exe
+```
+
+Both versions use the same state files, so they can run side by side. The integration scenarios and the benchmark can run against either:
+
+```bash
+STUDIO_QUEUE_TEST_BIN=<path-to-exe> cargo test --test integration
+cargo bench --bench proxy -- --proxy <path-to-exe> --label blood
+```
+
 ## CLI
 
 ```bash
