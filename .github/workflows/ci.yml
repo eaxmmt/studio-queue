@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  BLOOD_VERSION: 0.0.21
+  BLOOD_VERSION: 0.0.22
 
 jobs:
   check:

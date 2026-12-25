@@ -12,7 +12,7 @@ An MCP stdio proxy that coordinates multiple AI agents sharing Roblox Studio.
 
 ## Build
 
-studio-queue is written in [Blood](https://github.com/anomalyco/blood) and runs on Windows. It builds with Blood 0.0.21:
+studio-queue is written in [Blood](https://github.com/anomalyco/blood) and runs on Windows. It builds with Blood 0.0.22:
 
 ```bash
 cd blood
