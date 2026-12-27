@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  BLOOD_VERSION: 0.0.22
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
@@ -15,23 +15,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood
-        shell: pwsh
-        run: |
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
-          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
-          "$env:LOCALAPPDATA/Programs/Blood/bin" >> $env:GITHUB_PATH
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Unit tests
-        working-directory: blood
-        run: blood test
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-      - name: Build
-        working-directory: blood
-        run: blood build --release -o studio-queue.exe
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: End-to-end tests
-        working-directory: tests
-        run: |
-          blood build --release -o test-tools.exe
-          blood test
+      - name: Test
+        run: cargo test --locked

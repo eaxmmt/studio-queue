@@ -12,33 +12,27 @@ An MCP stdio proxy that coordinates multiple AI agents sharing Roblox Studio.
 
 ## Build
 
-studio-queue is written in [Blood](https://github.com/anomalyco/blood) and runs on Windows. It builds with Blood 0.0.22:
+studio-queue is written in Rust and needs Rust 1.89 or newer:
 
 ```bash
-cd blood
-blood build --release -o studio-queue.exe
+cargo build --release
 ```
 
-Point your MCP client's Roblox Studio server command at `blood/studio-queue.exe`.
+Point your MCP client's Roblox Studio server command at `target/release/studio-queue.exe`.
+
+Versions before 0.2 were written in [Blood](https://github.com/anomalyco/blood). They use the same state files, so both can run side by side.
 
 ## Test
 
-Unit tests:
-
 ```bash
-cd blood
-blood test
+cargo test
 ```
 
-End-to-end tests, which run the program built above against a fake Studio:
+The end-to-end tests run the program against a fake Studio. They can also test another build of it:
 
 ```bash
-cd tests
-blood build --release -o test-tools.exe
-blood test
+STUDIO_QUEUE_TEST_BIN=<path-to-exe> cargo test --test end_to_end
 ```
-
-`test-tools.exe bench` measures the same program.
 
 ## CLI
 
