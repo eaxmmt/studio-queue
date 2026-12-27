@@ -69,3 +69,74 @@ test "doctor finds the newest Studio without its batch file" {
         assert out.stdout.contains("new\\StudioMCP.exe")
     }
 }
+
+/// The file name of the program under test.
+priv fn own_name() -> str needs { Rig } {
+    let parts = program().replace("/", "\\").split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+/// Waits until the watch says a line with `text` in it, and returns that line.
+priv fn said(mut child: std.sys.IoChild, mut lines: Lines, text: str) -> str needs { Rig } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + REPLY_MS * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        while lines.next() is .Some(line) {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(line.view_of())
+            let line = raw.to_str() ?? ""
+            if line.contains(text) { return line }
+        }
+        let _ = child.read_stdout_within(mut lines.buf, 200_000_000) ?? 0
+    }
+    std.test.fail_msg("the watch never said $text")
+    ""
+}
+
+test "watch --json says which places are open and who uses them" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let studios = "$dir\\studios.txt"
+        std.sys.write_text(studios, r#"{"studios":[{"id":"s1","name":"Pizza (placeId: 12)","placeId":12}]}"#)?
+        let vars: [(str, str)] = [
+            ("STUDIO_QUEUE_CHILD_CMD", MOCK), ("STUDIO_QUEUE_CHILD_ARGS", "[\"--serve\"]"),
+            ("MOCK_STUDIOS_FILE", studios.clone()),
+            // It runs itself, so its Studio is open.
+            ("STUDIO_QUEUE_STUDIO_EXE", own_name()),
+        ]
+        let child = start(command_in(dir, ["watch", "--json", "--interval", "100"], vars))?
+        defer child.abort()
+        let lines = Lines {}
+        let first = said(mut child, mut lines, "Pizza")?
+        assert first.contains(r#""studio":"open""#) && first.contains(r#""place_id":"12""#)
+        assert first.contains(r#""play":null"#)
+
+        let a = Agent.spawn(dir, "agent-A", [])?
+        defer Agent.kill(move a)
+        let b = Agent.spawn(dir, "agent-B", [])?
+        defer Agent.kill(move b)
+        a.play()?
+        let playing = said(mut child, mut lines, r#""play":{"owner":"agent-A""#)?
+        assert playing.contains(r#""waiting":[]"#)
+        let _ = b.begin("start_stop_play", PLAY)?
+        let _ = said(mut child, mut lines, r#""waiting":[{"owner":"agent-B""#)?
+
+        std.sys.write_text(studios, r#"{"studios":[]}"#)?
+        let _ = said(mut child, mut lines, r#"{"studio":"silent","places":[]}"#)?
+    }
+}
+
+test "watch --json says when Studio is closed or has no server" {
+    provide { std.sys.Host } {
+        let dir = new_dir()?
+        let closed = start(command_in(dir, ["watch", "--json"], [("STUDIO_QUEUE_STUDIO_EXE", "no-such.exe")]))?
+        defer closed.abort()
+        let lines = Lines {}
+        let _ = said(mut closed, mut lines, r#"{"studio":"closed","places":[]}"#)?
+        let missing = start(command_in(dir, ["watch", "--json"], [
+            ("STUDIO_QUEUE_STUDIO_EXE", own_name()), ("STUDIO_QUEUE_CHILD_CMD", "$dir\\gone.exe"),
+        ]))?
+        defer missing.abort()
+        let more = Lines {}
+        let _ = said(mut missing, mut more, r#"{"studio":"missing","places":[]}"#)?
+    }
+}

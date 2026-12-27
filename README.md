@@ -46,9 +46,22 @@ blood test
 studio-queue [proxy]                                 # Run MCP stdio proxy (default)
 studio-queue status [--studio <id>] [--json]         # Inspect queue state once
 studio-queue watch [--studio <id>] [--interval <ms>] # Live-updating terminal queue view
+studio-queue watch --json [--interval <ms>]          # Open places and who uses them, for other programs
 studio-queue clear [--studio <id>]                   # Force-clear active holder lock(s)
 studio-queue doctor                                  # Check Roblox MCP setup & live handshake
 ```
+
+### Watching from another program
+
+`watch --json` writes a line of JSON each time something changes, with all there is to know in it:
+
+```json
+{"studio":"open","places":[{"id":"…","name":"Pizza Tycoon","place_id":"123","file":"","play":{"owner":"agent-A","kind":"playtest","seconds":42},"waiting":[{"owner":"agent-B","tool":"playtest","target":""}],"working":[]}]}
+```
+
+- `studio` is `open`, `closed`, `missing` (no MCP server), or `silent`: Studio is open but lists no place, because none is open in it or its MCP server is turned off.
+- `owner` is the agent's `STUDIO_QUEUE_OWNER`, or else the process id of its proxy.
+- `working` lists edits and other tools that run right now.
 
 ### Finding Studio
 

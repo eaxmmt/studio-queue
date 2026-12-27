@@ -45,6 +45,9 @@ pub shareable extern service Kernel32 {
     priv fn create_event(attrs: Option<WinPtr>, manual_reset: i32, signalled: i32, @ptr name: [u16]) -> u64 = "CreateEventW";
     priv fn open_event(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW";
     priv fn set_event(event: u64) -> i32 = "SetEvent";
+    priv fn create_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    priv fn first_process(snapshot: u64, @ptr mut entry: [u16]) -> i32 = "Process32FirstW";
+    priv fn next_process(snapshot: u64, @ptr mut entry: [u16]) -> i32 = "Process32NextW";
 }
 
 priv const HANDLE_FLAG_INHERIT: u32 = 1
@@ -181,4 +184,30 @@ pub fn wake_proxy(pid: u32) needs { Kernel32 } {
     if event == 0 { return }
     let _ = Kernel32.set_event(event)
     close_all([event])
+}
+
+priv const SNAPSHOT_PROCESSES: u32 = 2
+priv const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// PROCESSENTRY32W in 16-bit units: dwSize is first, and szExeFile starts at byte 44.
+priv const ENTRY_UNITS: u64 = 284
+priv const ENTRY_NAME: u64 = 22
+
+/// Whether a program with this file name runs, whoever started it.
+pub fn is_running(exe: str) -> bool needs { Kernel32 } {
+    let snapshot = Kernel32.create_snapshot(SNAPSHOT_PROCESSES, 0)
+    if snapshot == INVALID_HANDLE { return false }
+    let wanted = std.text.ascii_lower_str(exe)
+    let entry: [u16; 284] = [0u16; 284]
+    entry[0] = 568
+    let found = false
+    let more = Kernel32.first_process(snapshot, mut entry[0u64..ENTRY_UNITS])
+    while more != 0 && !found {
+        let end = ENTRY_NAME
+        while end < ENTRY_UNITS && entry[end] != 0 { end += 1 }
+        let name = std.sys.utf16_to_utf8(entry[ENTRY_NAME..end].to_vec()) ?? ""
+        found = std.text.ascii_lower_str(name) == wanted
+        more = Kernel32.next_process(snapshot, mut entry[0u64..ENTRY_UNITS])
+    }
+    close_all([snapshot])
+    found
 }

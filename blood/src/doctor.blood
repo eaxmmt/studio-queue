@@ -6,16 +6,16 @@ priv const TOOLS_REPLY_MS: u64 = 30_000
 priv const EXIT_MS: u64 = 2_000
 priv const STDERR_LINES: u64 = 20
 
-/// A proxy under test. Its owner must close or abort `child`.
-priv linear struct Trial { child: std.sys.IoChild, lines: Lines }
+/// An MCP server that this program started and talks to. Its owner must close or abort `child`.
+pub linear struct Trial { child: std.sys.IoChild, lines: Lines }
 
-priv fn Trial.send(mut t: Trial, message: str) {
+pub fn Trial.send(mut t: Trial, message: str) {
     // A proxy that is gone shows in the missing reply.
     let _ = try t.child.write_all("$message\n")
 }
 
 /// The response to request `id`, or `None` if it does not come within `timeout_ms`.
-priv fn Trial.reply(mut t: Trial, id: u64, timeout_ms: u64) -> Option<std.json.Doc> needs { std.sys.Clock } {
+pub fn Trial.reply(mut t: Trial, id: u64, timeout_ms: u64) -> Option<std.json.Doc> needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * MS
     while true {
         let now = std.sys.Clock.now()
@@ -82,7 +82,7 @@ priv fn tools_in(doc: std.json.Doc) -> (u64, bool) {
 }
 
 /// Lets the proxy end by itself, so that it can clean up, and returns the end of its stderr.
-priv fn Trial.finish(move t: Trial) -> Vec<str> needs { std.sys.Process } {
+pub fn Trial.finish(move t: Trial) -> Vec<str> needs { std.sys.Process } {
     let Trial { child, lines: _ } = move t
     child.close_stdin()
     let _ = try child.wait_within(EXIT_MS * MS)

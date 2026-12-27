@@ -23,6 +23,8 @@ priv struct Mock {
     /// Replaces the answer to `get_studio_state`.
     state_file: str,
     shared_file: str,
+    /// The file with the answer to `list_roblox_studios`.
+    studios_file: str,
     fail_play_start: bool,
     /// Play cannot be stopped while this file exists.
     fail_play_stop_file: str,
@@ -44,6 +46,7 @@ priv fn Mock.from_env() -> Mock needs { std.sys.Env } {
         log_file: std.sys.Env.var("MOCK_LOG_FILE") ?? "",
         state_file: std.sys.Env.var("MOCK_STATE_FILE") ?? "",
         shared_file: std.sys.Env.var("MOCK_SHARED_STATE_FILE") ?? "",
+        studios_file: std.sys.Env.var("MOCK_STUDIOS_FILE") ?? "",
         fail_play_start: (std.sys.Env.var("MOCK_FAIL_PLAY_START") ?? "") == "1",
         fail_play_stop_file: std.sys.Env.var("MOCK_FAIL_PLAY_STOP_FILE") ?? "",
         edit_delay_ms: mock_ms("MOCK_EDIT_DELAY_MS"),
@@ -176,6 +179,9 @@ priv fn Mock.call(mut m: Mock, tool: str, args: std.json.DocNode) -> str needs {
         "screen_capture" => m.capture(studio)?,
         "get_console_output" => mock_reply(MOCK_CONSOLE, false),
         "get_studio_state" => mock_reply(m.studio_state(studio)?, false),
+        "list_roblox_studios" if !m.studios_file.is_empty() => {
+            mock_reply(std.sys.Fs.read_text(m.studios_file) ?? "", false)
+        }
         _ => mock_reply("ok:$tool", false),
     }
 }

@@ -12,6 +12,8 @@ USAGE:
                                             Inspect queue state once
   studio-queue watch [--studio <id>] [--interval <ms>]
                                             Live-updating terminal view of the queue
+  studio-queue watch --json [--interval <ms>]
+                                            The open places and who uses them, as lines of JSON
   studio-queue clear [--studio <id>]        Force-clear active holder lock(s)
   studio-queue doctor                       Check Roblox MCP setup and run a live proxy self-test
   studio-queue --help | --version"
@@ -137,7 +139,11 @@ pub fn run_status(args: [str]) -> u8 needs { std.sys.Host, Kernel32 } {
 }
 
 pub fn run_watch(args: [str]) -> u8 needs { std.sys.Host, Kernel32 } {
-    let flags = Flags.parse(args, " --studio --interval ") catch { BadFlag { reason } => { return bad_usage(reason) } }
+    let flags = Flags.parse(args, " --studio --interval --json ") catch { BadFlag { reason } => { return bad_usage(reason) } }
+    if flags.json {
+        if flags.studio.is_some() { return bad_usage("--json shows every studio, so it takes no --studio") }
+        return run_live(flags.interval_ms)
+    }
     let q = outside_queue()
     try {
         let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term])?
