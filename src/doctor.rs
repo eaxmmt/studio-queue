@@ -1,5 +1,6 @@
 //! The `doctor` command: checks the setup, then talks to a real proxy like an MCP client would.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::process::{Command, ExitCode};
@@ -72,8 +73,15 @@ pub(crate) fn run() -> ExitCode {
 
 fn start_proxy() -> io::Result<Client> {
     let mut command = Command::new(std::env::current_exe()?);
-    command.arg("proxy");
+    command.args(proxy_args(std::env::args_os().skip(1)));
     Client::start(command, true)
+}
+
+/// The arguments that ask for the proxy in the place of `doctor`. A program with this one inside has
+/// more of its own before that.
+fn proxy_args(own: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let before = own.take_while(|arg| arg != "doctor");
+    before.chain(["proxy".into()]).collect()
 }
 
 /// Whether the proxy completes the handshake and offers `playtest`. Fails with what to tell people.
@@ -112,4 +120,16 @@ fn shake_hands(proxy: &mut Client) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_proxy_is_also_found_inside_another_program() {
+        let args = |own: &[&str]| proxy_args(own.iter().map(OsString::from));
+        assert_eq!(args(&["doctor"]), ["proxy"]);
+        assert_eq!(args(&["studio", "doctor"]), ["studio", "proxy"]);
+    }
 }
